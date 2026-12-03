@@ -23,6 +23,13 @@ struct MailSmithApp: App {
         }
         .commands { MailCommands(model: model) }
 
+        WindowGroup("New Message", id: UIState.composeWindowID, for: UUID.self) { $draftID in
+            ComposeWindow(draftID: draftID)
+                .environmentObject(model)
+        }
+        .defaultSize(width: 660, height: 580)
+        .restorationBehavior(.disabled)
+
         SwiftUI.Settings {
             SettingsView()
                 .environmentObject(model)
