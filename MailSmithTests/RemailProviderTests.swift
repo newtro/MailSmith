@@ -55,14 +55,15 @@ private let thread1 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 private let draft1 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
 private func summaryJSON(id: String, mailbox: String = own, folder: String = "inbox", read: Bool = false,
-                         starred: Bool = false, subject: String = "Hello", thread: String = thread1) -> String {
+                         starred: Bool = false, subject: String = "Hello", thread: String = thread1,
+                         labels: String = "") -> String {
     """
     {"id":"\(id)","thread_id":"\(thread)","domain":"example.com","direction":"inbound",
      "from":"sender@external.test","from_name":"Sender","envelope_from":null,"to":["sam@example.com"],
      "subject":"\(subject)","snippet":"snip","attachment_count":0,"spam_score":null,
      "jev_spam_probability":null,"jev_priority_score":null,"jev_priority_level":null,"jev_classified_at":null,
      "is_junk":false,"received_at":"2026-09-21T08:11:58.442Z","folder":"\(folder)","read":\(read),
-     "starred":\(starred),"labels":[],"mailbox_id":"\(mailbox)","mailbox_email":"sam@example.com"}
+     "starred":\(starred),"labels":[\(labels)],"mailbox_id":"\(mailbox)","mailbox_email":"sam@example.com"}
     """
 }
 
@@ -133,7 +134,8 @@ final class RemailDecodingTests: XCTestCase {
         XCTAssertFalse(summary.isRead)
         XCTAssertTrue(summary.isStarred)
         XCTAssertTrue(summary.hasAttachments)
-        XCTAssertEqual(summary.labels, ["Receipts"])
+        // Label ids, not names, carrying the mailbox the row (and so the label) belongs to.
+        XCTAssertEqual(summary.labels, ["\(linked):l1"])
         XCTAssertEqual(summary.date.timeIntervalSince1970, 1_789_978_318.442, accuracy: 0.001)
     }
 
@@ -816,5 +818,196 @@ private final class LockedCounter: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         value += 1
         return value - 1
+    }
+}
+
+// MARK: - Labels
+
+private let labelOwn = "99999999-9999-4999-8999-999999999991"
+private let labelLinked = "99999999-9999-4999-8999-999999999992"
+
+private func labelJSON(_ id: String, _ name: String, color: String = "#22c55e") -> String {
+    #"{"id":"\#(id)","name":"\#(name)","color":"\#(color)"}"#
+}
+
+final class RemailLabelTests: XCTestCase {
+    func testLabelsListEveryMailboxWithCompositeIDsAndColours() async throws {
+        let server = standardServer { call in
+            guard call.path == "/api/mail/labels" else { return nil }
+            return (200, """
+            {"labels":[
+              {"id":"\(labelOwn)","name":"Receipts","color":"#22c55e","uses":3,"mailbox_id":"\(own)","mailbox_email":"Sam@example.com"},
+              {"id":"\(labelLinked)","name":"Receipts","color":"not-a-colour","uses":0,"mailbox_id":"\(linked)","mailbox_email":"scott@newtro.test"},
+              {"name":"no id, skipped"}
+            ]}
+            """)
+        }
+        let labels = try await makeProvider(server).labels()
+        let call = try XCTUnwrap(server.calls("/api/mail/labels").first)
+        XCTAssertEqual(call.method, "GET")
+        XCTAssertEqual(call.query, ["mailbox": "all"])
+        XCTAssertEqual(labels, [
+            MailLabel(accountID: "acct", labelID: "\(own):\(labelOwn)", name: "Receipts", colorHex: "#22C55E"),
+            // A linked mailbox's label says whose it is; a colour that is not one is dropped.
+            MailLabel(accountID: "acct", labelID: "\(linked):\(labelLinked)", name: "Receipts (scott@newtro.test)", colorHex: nil),
+        ])
+    }
+
+    func testLabelWithoutAMailboxKeepsABareID() throws {
+        let wire = try JSONDecoder().decode(RemailWireLabel.self, from: Data(labelJSON("l9", "Old", color: "#abc").utf8))
+        XCTAssertEqual(wire.label(accountID: "acct", ownEmail: "sam@example.com"),
+                       MailLabel(accountID: "acct", labelID: "l9", name: "Old", colorHex: "#AABBCC"))
+        XCTAssertEqual(RemailLabelID("l9"), RemailLabelID(mailbox: nil, serverID: "l9"))
+        XCTAssertEqual(RemailLabelID("\(own):l9"), RemailLabelID(mailbox: own, serverID: "l9"))
+        XCTAssertEqual(RemailLabelID("\(own):l9").encoded, "\(own):l9")
+    }
+
+    func testSummaryLabelIDsMatchLabelsInListsChangesAndRefetch() async throws {
+        let labelled = summaryJSON(id: msgA, mailbox: linked, labels: labelJSON(labelLinked, "Receipts"))
+        let row = summaryJSON(id: msgB, labels: labelJSON(labelOwn, "Receipts"))
+        let detail = String(row[..<row.lastIndex(of: "}")!])
+            + #","html":null,"text":"hi","cc":[],"bcc":[],"headers":{},"attachments":[]}"#
+        let server = standardServer(
+            changes: changesJSON(messages: labelled,
+                                 stateChanges: #"{"id":"\#(msgB)","mailbox_id":"\#(own)","folder":"archive","read":true,"starred":false}"#)
+        ) { call in
+            call.path == "/api/mail/messages/\(msgB)" ? (200, detail) : nil
+        }
+        let delta = try await makeProvider(server).sync(cursor: cursor())
+        XCTAssertEqual(delta.upserts.map(\.ref.id), ["\(linked):\(msgA)", "\(own):\(msgB)"])
+        XCTAssertEqual(delta.upserts[0].labels, ["\(linked):\(labelLinked)"])
+        // A state change for a row not seen before is refetched, labels included.
+        XCTAssertEqual(delta.upserts[1].labels, ["\(own):\(labelOwn)"])
+        XCTAssertEqual(delta.upserts[1].folder, .archive)
+    }
+
+    func testMessagesForALabelAsksItsMailboxAndPagesToTheLimit() async throws {
+        let ids = (0..<5).map { "aaaaaaaa-aaaa-4aaa-8aaa-00000000000\($0)" }
+        func page(_ slice: ArraySlice<String>, next: String?) -> String {
+            let rows = slice.map { summaryJSON(id: $0, mailbox: linked, folder: "archive", labels: labelJSON(labelLinked, "Receipts")) }
+            return #"{"messages":[\#(rows.joined(separator: ",")),{"bad":true}],"total":5,"next_cursor":\#(next.map { "\"\($0)\"" } ?? "null")}"#
+        }
+        let server = standardServer { call in
+            guard call.path == "/api/mail/messages" else { return nil }
+            switch call.query["cursor"] {
+            case nil: return (200, page(ids[0..<2], next: "P2"))
+            case "P2": return (200, page(ids[2..<4], next: "P3"))
+            default: return (200, page(ids[4..<5], next: nil))
+            }
+        }
+        let provider = makeProvider(server)
+        let all = try await provider.messages(labelID: "\(linked):\(labelLinked)", limit: 200)
+        XCTAssertEqual(all.map(\.ref.id), ids.map { "\(linked):\($0)" })
+        XCTAssertEqual(all.first?.labels, ["\(linked):\(labelLinked)"])
+        XCTAssertEqual(all.first?.folder, .archive)
+        let calls = server.calls("/api/mail/messages")
+        XCTAssertEqual(calls.count, 3)
+        // The default folder with `label` is Inbox + Archive + Sent on the server;
+        // `folder=all` would add Spam and Trash.
+        XCTAssertEqual(calls[0].query, ["label": labelLinked, "folder": "inbox", "mailbox": linked, "limit": "200"])
+        XCTAssertEqual(calls.map { $0.query["cursor"] }, [nil, "P2", "P3"])
+
+        // The limit stops the paging and trims the answer.
+        let some = try await provider.messages(labelID: "\(linked):\(labelLinked)", limit: 3)
+        XCTAssertEqual(some.count, 3)
+        let later = server.calls("/api/mail/messages").dropFirst(3)
+        XCTAssertEqual(later.map { $0.query["limit"] }, ["3", "1"])
+
+        // A bare label id (no mailbox known) looks in every mailbox.
+        _ = try await provider.messages(labelID: labelOwn, limit: 1)
+        XCTAssertEqual(server.calls("/api/mail/messages").last?.query["mailbox"], "all")
+        XCTAssertEqual(server.calls("/api/mail/messages").last?.query["label"], labelOwn)
+    }
+
+    func testAddAndRemoveLabelUseThePerMessageRoutePinnedToTheMailbox() async throws {
+        let server = standardServer { call in
+            call.path.hasSuffix("/labels") && call.method == "POST"
+                ? (200, #"{"labels":[\#(labelJSON(labelOwn, "Receipts"))]}"#) : nil
+        }
+        let provider = makeProvider(server)
+        try await provider.apply(.addLabel("\(own):\(labelOwn)"), to: ["\(own):\(msgA)", "\(own):\(msgB)", "draft:\(own):\(draft1)"])
+        try await provider.apply(.removeLabel("\(own):\(labelOwn)"), to: ["\(own):\(msgA)"])
+
+        let calls = server.calls.filter { $0.path.hasSuffix("/labels") }
+        XCTAssertEqual(Set(calls.prefix(2).map(\.path)),
+                       ["/api/mail/messages/\(msgA)/labels", "/api/mail/messages/\(msgB)/labels"])
+        XCTAssertEqual(calls.count, 3) // The draft is skipped: a draft carries no labels.
+        for call in calls.prefix(2) {
+            XCTAssertEqual(call.method, "POST")
+            XCTAssertEqual(call.body["add"] as? [String], [labelOwn])
+            XCTAssertNil(call.body["remove"])
+            XCTAssertEqual(call.body["mailbox"] as? String, own)
+        }
+        XCTAssertEqual(calls[2].path, "/api/mail/messages/\(msgA)/labels")
+        XCTAssertEqual(calls[2].body["remove"] as? [String], [labelOwn])
+        XCTAssertNil(calls[2].body["add"])
+        XCTAssertEqual(calls[2].body["mailbox"] as? String, own)
+        // Nothing went through the state or bulk routes: labels leave the folder alone.
+        XCTAssertTrue(server.calls.allSatisfy { !$0.path.hasSuffix("/state") && !$0.path.hasSuffix("/bulk") })
+    }
+
+    func testLabelChangeIsRememberedForLaterStateChanges() async throws {
+        // `/changes` never reports a label change, and a state change is rebuilt
+        // from what the provider remembers: the label has to be in that memory.
+        var first = true
+        let lock = NSLock()
+        let server = standardServer { call in
+            if call.path == "/api/mail/changes" {
+                lock.lock(); defer { lock.unlock() }
+                if first {
+                    first = false
+                    return (200, changesJSON(messages: summaryJSON(id: msgA)))
+                }
+                return (200, changesJSON(stateChanges: #"{"id":"\#(msgA)","mailbox_id":"\#(own)","folder":"inbox","read":true,"starred":false}"#))
+            }
+            if call.path.hasSuffix("/labels") { return (200, #"{"labels":[\#(labelJSON(labelOwn, "Receipts"))]}"#) }
+            return nil
+        }
+        let provider = makeProvider(server)
+        let seen = try await provider.sync(cursor: cursor())
+        XCTAssertEqual(seen.upserts.first?.labels, [])
+        try await provider.apply(.addLabel("\(own):\(labelOwn)"), to: ["\(own):\(msgA)"])
+        let delta = try await provider.sync(cursor: cursor())
+        XCTAssertEqual(delta.upserts.first?.labels, ["\(own):\(labelOwn)"])
+        XCTAssertEqual(delta.upserts.first?.isRead, true)
+    }
+
+    func testALabelOfAnotherMailboxIsRefusedBeforeAnyRequest() async {
+        let server = standardServer()
+        let provider = makeProvider(server)
+        do {
+            try await provider.apply(.addLabel("\(linked):\(labelLinked)"), to: ["\(linked):\(msgA)", "\(own):\(msgB)"])
+            XCTFail("expected a refusal")
+        } catch {
+            XCTAssertEqual(error as? MailError,
+                           .unsupported("That label belongs to a different mailbox than the message."))
+        }
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+
+    func testCreateLabelPostsTheNameToTheOwnMailbox() async throws {
+        let server = standardServer { call in
+            guard call.path == "/api/mail/labels", call.method == "POST" else { return nil }
+            return (200, ##"{"label":{"id":"\##(labelOwn)","name":"Travel","color":"#6b7280","mailbox_id":"\##(own)","mailbox_email":"sam@example.com"}}"##)
+        }
+        let label = try await makeProvider(server).createLabel(name: "  Travel ")
+        let call = try XCTUnwrap(server.calls("/api/mail/labels").first)
+        XCTAssertEqual(call.method, "POST")
+        // No `mailbox` (the server's default is the own one) and no `color` (its default grey).
+        XCTAssertEqual(call.body.keys.sorted(), ["name"])
+        XCTAssertEqual(call.body["name"] as? String, "Travel")
+        XCTAssertEqual(label, MailLabel(accountID: "acct", labelID: "\(own):\(labelOwn)", name: "Travel", colorHex: "#6B7280"))
+    }
+
+    func testCreateLabelConflictSurfacesTheServersSentence() async {
+        let server = standardServer { call in
+            call.path == "/api/mail/labels" ? (409, #"{"error":"A label named \"Travel\" already exists."}"#) : nil
+        }
+        do {
+            _ = try await makeProvider(server).createLabel(name: "Travel")
+            XCTFail("expected a conflict")
+        } catch {
+            XCTAssertEqual(error as? MailError, .http(status: 409, message: "A label named \"Travel\" already exists."))
+        }
     }
 }

@@ -8,6 +8,10 @@ struct ThreadRowView: View {
     let showAccount: Bool
     /// Sent and Drafts list who the mail is to, not who it is from.
     let showRecipients: Bool
+    /// The label chips to show (already capped, the viewed label left out).
+    var labels = LabelChips()
+    /// Where the newest message is, when the list mixes folders.
+    var folderBadge: FolderRole?
 
     private var latest: MessageSummary { row.latest }
 
@@ -96,6 +100,20 @@ struct ThreadRowView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
+                if folderBadge != nil || !labels.isEmpty {
+                    HStack(spacing: 5) {
+                        if let folderBadge {
+                            FolderBadge(folder: folderBadge)
+                        }
+                        ForEach(labels.shown) { label in
+                            LabelChip(label: label)
+                        }
+                        if labels.overflow > 0 {
+                            LabelOverflowChip(hidden: labels.hidden)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -112,6 +130,9 @@ struct ThreadRowView: View {
         if row.isStarred { parts.append("Starred") }
         if row.hasAttachments { parts.append("Has attachments") }
         if let triage = row.triage { parts.append("Triage: \(triage.category.title). \(triage.summary)") }
+        if let folderBadge { parts.append("In \(folderBadge.title)") }
+        let names = (labels.shown + labels.hidden).map(\.name)
+        if !names.isEmpty { parts.append("Labels: " + names.joined(separator: ", ")) }
         if showAccount, let account { parts.append("Account \(account.email)") }
         return parts.joined(separator: ", ")
     }

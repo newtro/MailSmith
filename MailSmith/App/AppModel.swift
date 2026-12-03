@@ -51,10 +51,21 @@ final class AppModel: ObservableObject {
     @Published var starredOnly = false { didSet { if starredOnly != oldValue { reloadSoon() } } }
     /// Restricts the inbox to one triage category; `nil` shows everything.
     @Published var categoryFilter: TriageCategory? { didSet { if categoryFilter != oldValue { reloadSoon() } } }
+    /// Shows the mail carrying one label (from every folder but junk and trash)
+    /// instead of a folder. Setting it also asks the server for that label's mail.
+    @Published var labelFilter: MailLabel? {
+        didSet {
+            guard labelFilter != oldValue else { return }
+            reloadSoon()
+            if let labelFilter { Task { await self.fetchMessages(for: labelFilter) } }
+        }
+    }
     /// Non-empty means the list shows search results instead of the folder.
     @Published var searchText = "" { didSet { if searchText != oldValue { reloadSoon(debounce: true) } } }
 
     @Published private(set) var threads: [ThreadRow] = []
+    /// User labels of every account, in each provider's order.
+    @Published private(set) var labels: [MailLabel] = []
     @Published private(set) var unreadCounts: [String: Int] = [:]
     @Published private(set) var isSyncing = false
     @Published private(set) var isSearchingServer = false
@@ -90,6 +101,7 @@ final class AppModel: ObservableObject {
         do {
             accounts = try await store.accounts()
             triage = try await store.triage()
+            labels = try await store.labels()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -134,6 +146,8 @@ final class AppModel: ObservableObject {
             providers[id] = nil
             accounts = try await store.accounts()
             triage = try await store.triage()
+            labels = try await store.labels()
+            if labelFilter?.accountID == id { labelFilter = nil }
             if scope == .account(id) { scope = .all }
             await reload()
         } catch {
@@ -184,12 +198,74 @@ final class AppModel: ObservableObject {
                 }
             }
             accountsNeedingSignIn.remove(account.id)
+            await syncLabels(account, provider)
         } catch MailError.authRequired {
             accountsNeedingSignIn.insert(account.id)
         } catch is CancellationError {
         } catch {
             errorMessage = "\(account.email): \(error.localizedDescription)"
         }
+    }
+
+    /// Refreshes an account's label list. A failure here never fails the mail sync.
+    private func syncLabels(_ account: Account, _ provider: MailProvider) async {
+        guard let fresh = try? await provider.labels(), self.account(account.id) != nil else { return }
+        try? await store.replaceLabels(accountID: account.id, with: fresh)
+        if let all = try? await store.labels(), all != labels {
+            labels = all
+            if let current = labelFilter, current.accountID == account.id {
+                // Renamed or recoloured: follow it. Deleted: leave the label view.
+                labelFilter = all.first { $0.id == current.id }
+            }
+        }
+    }
+
+    /// Asks the server which messages carry a label and brings the cache in
+    /// line: label changes made elsewhere do not always arrive through sync.
+    private func fetchMessages(for label: MailLabel) async {
+        guard let provider = provider(for: label.accountID) else { return }
+        let limit = 200
+        do {
+            let fresh = try await provider.messages(labelID: label.labelID, limit: limit)
+            try await store.upsert(fresh)
+            if fresh.count < limit {
+                // The whole label came back, so anything else cached under it lost the label.
+                let listed = Set(fresh.map(\.ref))
+                var stale = try await store.messages(label: label).filter { !listed.contains($0.ref) }
+                for index in stale.indices { stale[index].labels.removeAll { $0 == label.labelID } }
+                try await store.upsert(stale)
+            }
+            await reload()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func labels(for accountID: String) -> [MailLabel] { labels.filter { $0.accountID == accountID } }
+
+    /// The labels that can be put on ALL of these messages: none when they span
+    /// accounts. A Remail login covers several mailboxes, each with its own
+    /// labels, and both ids carry the mailbox as a `<mailbox>:` prefix, so only
+    /// labels of the messages' own mailbox qualify.
+    func labels(applicableTo refs: [MessageRef]) -> [MailLabel] {
+        let accountIDs = Set(refs.map(\.accountID))
+        guard accountIDs.count == 1, let accountID = accountIDs.first, let account = account(accountID) else { return [] }
+        let all = labels(for: accountID)
+        guard account.kind == .remail else { return all }
+        func mailbox(_ id: String) -> String? { id.firstIndex(of: ":").map { String(id[..<$0]) } }
+        let mailboxes = Set(refs.map { mailbox($0.id) })
+        guard mailboxes.count == 1, let only = mailboxes.first else { return [] }
+        return all.filter { mailbox($0.labelID) == only }
+    }
+
+    func createLabel(accountID: String, name: String) async throws -> MailLabel {
+        guard let provider = provider(for: accountID) else { throw MailError.notConfigured("Account removed.") }
+        let label = try await provider.createLabel(name: name)
+        // If the list cannot be refetched right now, the new label is still known.
+        let fresh = (try? await provider.labels()) ?? (labels(for: accountID) + [label])
+        try await store.replaceLabels(accountID: accountID, with: fresh)
+        labels = try await store.labels()
+        return label
     }
 
     // MARK: List
@@ -206,19 +282,21 @@ final class AppModel: ObservableObject {
     /// Rebuilds `threads` from the local cache for the current selection.
     func reload() async {
         let query = searchText.trimmingCharacters(in: .whitespaces)
-        let selection = ListSelection(scope: scope, folder: folder, starredOnly: starredOnly)
+        let selection = ListSelection(scope: scope, folder: folder, starredOnly: starredOnly, label: labelFilter)
         do {
             let messages: [MessageSummary]
-            if query.isEmpty {
+            if query.isEmpty, let label = labelFilter {
+                messages = try await store.messages(label: label)
+            } else if query.isEmpty {
                 messages = try await store.messages(folder: folder, accountID: scope.accountID, starredOnly: starredOnly)
             } else {
                 messages = try await store.searchLocal(query, accountID: scope.accountID)
             }
             // The selection moved on while the cache was being read: a newer reload owns the list.
             guard query == searchText.trimmingCharacters(in: .whitespaces),
-                  selection == ListSelection(scope: scope, folder: folder, starredOnly: starredOnly) else { return }
+                  selection == ListSelection(scope: scope, folder: folder, starredOnly: starredOnly, label: labelFilter) else { return }
             unreadCounts = try await store.unreadInboxCounts()
-            threads = buildThreads(messages, applyCategory: query.isEmpty)
+            threads = buildThreads(messages, applyCategory: query.isEmpty && labelFilter == nil)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -228,6 +306,7 @@ final class AppModel: ObservableObject {
         var scope: AccountScope
         var folder: FolderRole
         var starredOnly: Bool
+        var label: MailLabel?
     }
 
     private func buildThreads(_ messages: [MessageSummary], applyCategory: Bool) -> [ThreadRow] {
@@ -345,6 +424,8 @@ final class AppModel: ObservableObject {
                 case .markRead(let read): message.isRead = read
                 case .star(let starred): message.isStarred = starred
                 case .move(let folder): message.folder = folder
+                case .addLabel(let label): if !message.labels.contains(label) { message.labels.append(label) }
+                case .removeLabel(let label): message.labels.removeAll { $0 == label }
                 case .deleteForever: continue
                 }
                 changed.append(message)
@@ -376,6 +457,8 @@ final class AppModel: ObservableObject {
             case .markRead: current.isRead = original.isRead
             case .star: current.isStarred = original.isStarred
             case .move: current.folder = original.folder
+            case .addLabel(let label): if !original.labels.contains(label) { current.labels.removeAll { $0 == label } }
+            case .removeLabel(let label): if original.labels.contains(label), !current.labels.contains(label) { current.labels.append(label) }
             case .deleteForever: continue
             }
             restored.append(current)

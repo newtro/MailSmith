@@ -41,6 +41,15 @@ protocol MailProvider: Sendable {
 
     /// Addresses this account may send as; the first is the default.
     func sendAddresses() async throws -> [EmailAddress]
+
+    /// Every user label of the account (not system folders), in display order.
+    func labels() async throws -> [MailLabel]
+
+    /// Messages carrying a label, newest first, from every folder except junk
+    /// and trash. Summaries carry their current `labels`.
+    func messages(labelID: String, limit: Int) async throws -> [MessageSummary]
+
+    func createLabel(name: String) async throws -> MailLabel
 }
 
 enum MailError: LocalizedError, Equatable {

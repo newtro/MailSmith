@@ -124,6 +124,19 @@ struct EmailAddress: Codable, Hashable, Sendable {
     }
 }
 
+/// A user label (Remail label, Gmail user label). Labels belong to one account;
+/// a message can carry several, independently of its folder.
+struct MailLabel: Codable, Hashable, Sendable, Identifiable {
+    var accountID: String
+    /// The provider's label id.
+    var labelID: String
+    var name: String
+    /// `#RRGGBB` when the provider has a colour for it.
+    var colorHex: String?
+
+    var id: String { accountID + "|" + labelID }
+}
+
 /// Identifies one message across the whole app.
 struct MessageRef: Codable, Hashable, Sendable {
     var accountID: String
@@ -146,7 +159,8 @@ struct MessageSummary: Identifiable, Codable, Hashable, Sendable {
     var isRead: Bool
     var isStarred: Bool
     var hasAttachments: Bool
-    /// Provider label names (display only in v1).
+    /// Ids of the provider labels on this message (see `MailLabel`). System
+    /// labels that map to a folder or flag (inbox, starred, unread…) are not listed.
     var labels: [String] = []
 
     var id: MessageRef { ref }
@@ -211,8 +225,11 @@ enum MessageAction: Hashable, Sendable {
     case star(Bool)
     /// Move to a folder. `.archive` from inbox is "archive"; `.trash` is a soft delete.
     case move(FolderRole)
-    /// Permanent delete; only offered from Trash.
+    /// Permanent delete; only offered where the provider supports it.
     case deleteForever
+    /// Attach / detach a label by provider label id. Does not change the folder.
+    case addLabel(String)
+    case removeLabel(String)
 }
 
 // MARK: - AI triage

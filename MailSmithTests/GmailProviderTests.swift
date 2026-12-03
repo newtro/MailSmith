@@ -505,4 +505,108 @@ final class GmailProviderTests: XCTestCase {
         let fallback = try await GmailFixtures.provider(forbidden).sendAddresses()
         XCTAssertEqual(fallback, [EmailAddress(name: "Me Myself", email: "me@example.com")])
     }
+
+    // MARK: Labels
+
+    func testLabelsKeepsUserLabelsOnlyWithColourAndNestedNames() async throws {
+        let server = GmailFakeServer { _, _ in
+            .json(["labels": [
+                ["id": "INBOX", "name": "INBOX", "type": "system"],
+                ["id": "CATEGORY_SOCIAL", "name": "CATEGORY_SOCIAL", "type": "system"],
+                ["id": "Label_2", "name": "Work/Clients", "type": "user",
+                 "color": ["backgroundColor": "#16a765", "textColor": "#ffffff"]],
+                ["id": "Label_1", "name": "Work", "type": "user", "messageListVisibility": "show"],
+                ["id": "Label_3", "name": "archive-me", "type": "user", "color": ["textColor": "#000000"]],
+            ]])
+        }
+        let labels = try await GmailFixtures.provider(server).labels()
+        XCTAssertEqual(server.apiCalls, ["GET /labels"])
+        XCTAssertEqual(labels, [
+            MailLabel(accountID: "acct-1", labelID: "Label_3", name: "archive-me", colorHex: nil),
+            MailLabel(accountID: "acct-1", labelID: "Label_1", name: "Work", colorHex: nil),
+            MailLabel(accountID: "acct-1", labelID: "Label_2", name: "Work/Clients", colorHex: "#16A765"),
+        ])
+    }
+
+    func testSummaryLabelsAreTheUserLabelIDs() {
+        let message = GmailFixtures.decode(GmailMessage.self, GmailFixtures.metadata(
+            id: "m1", labels: ["INBOX", "Label_7", "UNREAD", "IMPORTANT", "CATEGORY_UPDATES", "STARRED", "Label_12", "SENT"]))
+        let summary = GmailMapping.summary(from: message, account: GmailFixtures.account)
+        XCTAssertEqual(summary.labels, ["Label_7", "Label_12"])
+        XCTAssertEqual(summary.folder, .inbox)
+        XCTAssertTrue(summary.isStarred)
+        XCTAssertEqual(GmailMapping.userLabelIDs(["DRAFT", "TRASH", "SPAM", "CHAT", "CATEGORY_PERSONAL"]), [])
+    }
+
+    func testMessagesForALabelListsByLabelIDAndPages() async throws {
+        let server = GmailFakeServer { call, _ in
+            if call.path == "/messages" {
+                if call.first("pageToken") == nil {
+                    return .json(["messages": [["id": "a"], ["id": "b"]], "nextPageToken": "p2"])
+                }
+                return .json(["messages": [["id": "c"], ["id": "gone"]]])
+            }
+            if call.path == "/messages/gone" { return .error(404, "Requested entity was not found.") }
+            let id = String(call.path.dropFirst("/messages/".count))
+            return .json(GmailFixtures.metadata(id: id, labels: ["Label_1", "INBOX"]))
+        }
+        let provider = GmailFixtures.provider(server)
+        let found = try await provider.messages(labelID: "Label_1", limit: 50)
+        XCTAssertEqual(found.map(\.ref.id), ["a", "b", "c"])
+        XCTAssertEqual(found.map(\.labels), [["Label_1"], ["Label_1"], ["Label_1"]])
+        let lists = server.calls.filter { $0.path == "/messages" }
+        XCTAssertEqual(lists.count, 2)
+        XCTAssertEqual(lists[0].query["labelIds"], ["Label_1"])
+        XCTAssertEqual(lists[0].first("maxResults"), "50")
+        // Spam and Trash stay out of a label view.
+        XCTAssertNil(lists[0].first("includeSpamTrash"))
+        XCTAssertNil(lists[0].first("q"))
+        XCTAssertEqual(lists[1].first("pageToken"), "p2")
+        XCTAssertEqual(lists[1].first("maxResults"), "48")
+        XCTAssertEqual(server.calls.first { $0.path == "/messages/a" }?.first("format"), "metadata")
+    }
+
+    func testMessagesForALabelStopsAtTheLimit() async throws {
+        let server = GmailFakeServer { call, _ in
+            if call.path == "/messages" {
+                return .json(["messages": [["id": "a"], ["id": "b"], ["id": "c"]], "nextPageToken": "more"])
+            }
+            let id = String(call.path.dropFirst("/messages/".count))
+            return .json(GmailFixtures.metadata(id: id, labels: ["Label_1"]))
+        }
+        let found = try await GmailFixtures.provider(server).messages(labelID: "Label_1", limit: 2)
+        XCTAssertEqual(found.map(\.ref.id), ["a", "b"])
+        XCTAssertEqual(server.calls.filter { $0.path == "/messages" }.count, 1)
+        XCTAssertEqual(server.calls.count, 3)
+    }
+
+    func testAddAndRemoveLabelUseBatchModify() async throws {
+        let server = actionServer(labels: [:])
+        let provider = GmailFixtures.provider(server)
+        try await provider.apply(.addLabel("Label_1"), to: ["a", "b"])
+        try await provider.apply(.removeLabel("Label_1"), to: ["a"])
+        XCTAssertEqual(server.apiCalls, ["POST /messages/batchModify", "POST /messages/batchModify"])
+        let bodies = server.calls.map(\.json)
+        XCTAssertEqual(bodies[0]["ids"] as? [String], ["a", "b"])
+        XCTAssertEqual(bodies[0]["addLabelIds"] as? [String], ["Label_1"])
+        XCTAssertNil(bodies[0]["removeLabelIds"])
+        XCTAssertEqual(bodies[1]["ids"] as? [String], ["a"])
+        XCTAssertEqual(bodies[1]["removeLabelIds"] as? [String], ["Label_1"])
+        XCTAssertNil(bodies[1]["addLabelIds"])
+    }
+
+    func testCreateLabelPostsVisibleLabel() async throws {
+        let server = GmailFakeServer { _, _ in
+            .json(["id": "Label_42", "name": "Travel/2027", "type": "user",
+                   "labelListVisibility": "labelShow", "messageListVisibility": "show"])
+        }
+        let label = try await GmailFixtures.provider(server).createLabel(name: " Travel/2027 ")
+        XCTAssertEqual(server.apiCalls, ["POST /labels"])
+        let body = server.calls[0].json
+        XCTAssertEqual(body["name"] as? String, "Travel/2027")
+        XCTAssertEqual(body["labelListVisibility"] as? String, "labelShow")
+        XCTAssertEqual(body["messageListVisibility"] as? String, "show")
+        XCTAssertEqual(body.count, 3)
+        XCTAssertEqual(label, MailLabel(accountID: "acct-1", labelID: "Label_42", name: "Travel/2027", colorHex: nil))
+    }
 }

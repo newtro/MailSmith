@@ -253,4 +253,7 @@ private struct UITestProvider: MailProvider {
     func apply(_ action: MessageAction, to messageIDs: [String]) async throws {}
     func send(_ message: OutgoingMessage) async throws {}
     func sendAddresses() async throws -> [EmailAddress] { [] }
+    func labels() async throws -> [MailLabel] { [] }
+    func messages(labelID: String, limit: Int) async throws -> [MessageSummary] { [] }
+    func createLabel(name: String) async throws -> MailLabel { throw MailError.unsupported("test") }
 }

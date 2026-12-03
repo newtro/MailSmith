@@ -47,6 +47,48 @@ enum RemailMessageID: Hashable, Sendable {
     }
 }
 
+// MARK: - Provider label ids
+
+/// The id MailSmith stores for a Remail label.
+///
+/// A label belongs to one mailbox, and a message's labels are always the
+/// labels of the mailbox its row belongs to. So, like a message id, a label
+/// id carries its mailbox: `"<mailbox_id>:<label_id>"`. That is what says
+/// which mailbox to list for a label view, and which messages a label can be
+/// attached to. A server that names no mailbox gives a bare `"<label_id>"`.
+struct RemailLabelID: Hashable, Sendable {
+    var mailbox: String?
+    var serverID: String
+
+    init(mailbox: String?, serverID: String) {
+        self.mailbox = mailbox?.isEmpty == true ? nil : mailbox
+        self.serverID = serverID
+    }
+
+    init(_ raw: String) {
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 2 {
+            self.init(mailbox: parts[0], serverID: parts[1])
+        } else {
+            self.init(mailbox: nil, serverID: raw)
+        }
+    }
+
+    var encoded: String { mailbox.map { "\($0):\(serverID)" } ?? serverID }
+}
+
+enum RemailColor {
+    /// The server stores `#rrggbb` in whatever case it was given; MailSmith
+    /// wants `#RRGGBB`. Anything else has no colour.
+    static func hex(_ raw: String?) -> String? {
+        guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if value.hasPrefix("#") { value.removeFirst() }
+        if value.count == 3 { value = value.map { "\($0)\($0)" }.joined() }
+        guard value.count == 6, value.allSatisfy(\.isHexDigit) else { return nil }
+        return "#" + value.uppercased()
+    }
+}
+
 // MARK: - Folders
 
 /// Remail's folders are exactly inbox, archive, trash, spam, sent. Drafts are
@@ -124,7 +166,7 @@ private extension KeyedDecodingContainer {
 
 /// `MessageSummary` as every list route sends it. Only `id` is required.
 struct RemailWireSummary: Decodable {
-    struct Label: Decodable { var name: String? }
+    struct Label: Decodable { var id: String }
 
     var id: String
     var threadID: String?
@@ -139,6 +181,7 @@ struct RemailWireSummary: Decodable {
     var folder: String
     var read: Bool
     var starred: Bool
+    /// The server's label ids, as sent (no mailbox).
     var labels: [String]
     var mailboxID: String?
     var mailboxEmail: String?
@@ -164,12 +207,15 @@ struct RemailWireSummary: Decodable {
         folder = c.lenient(String.self, .folder) ?? "inbox"
         read = c.lenient(Bool.self, .read) ?? false
         starred = c.lenient(Bool.self, .starred) ?? false
-        labels = (c.lenient([RemailLossy<Label>].self, .labels) ?? []).compactMap { $0.value?.name }
+        labels = (c.lenient([RemailLossy<Label>].self, .labels) ?? []).compactMap { $0.value?.id }
         mailboxID = c.lenient(String.self, .mailboxID)
         mailboxEmail = c.lenient(String.self, .mailboxEmail)
     }
 
     var messageID: RemailMessageID { .message(mailbox: mailboxID, id: id) }
+
+    /// The row's labels as stored ids: they are the labels of the row's mailbox.
+    var labelIDs: [String] { labels.map { RemailLabelID(mailbox: mailboxID, serverID: $0).encoded } }
 
     func summary(accountID: String) -> MessageSummary {
         // `from` is the header address and `from_name` its (sender-controlled)
@@ -190,7 +236,7 @@ struct RemailWireSummary: Decodable {
             isRead: read,
             isStarred: starred,
             hasAttachments: attachmentCount > 0,
-            labels: labels)
+            labels: labelIDs)
     }
 }
 
@@ -381,6 +427,68 @@ struct RemailWireDetail: Decodable {
             messageIDHeader: nonEmpty(messageIDHeader) ?? nonEmpty(headers["message-id"]),
             references: nonEmpty(headers["references"]) ?? nonEmpty(inReplyTo),
             attachments: attachments.map(\.info))
+    }
+}
+
+/// A label as `/api/mail/labels` sends it (list, and `{"label": …}` on create).
+struct RemailWireLabel: Decodable {
+    var id: String
+    var name: String
+    var color: String?
+    var mailboxID: String?
+    var mailboxEmail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, color, mailboxID = "mailbox_id", mailboxEmail = "mailbox_email"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = c.lenient(String.self, .name) ?? ""
+        color = c.lenient(String.self, .color)
+        mailboxID = c.lenient(String.self, .mailboxID)
+        mailboxEmail = c.lenient(String.self, .mailboxEmail)
+    }
+
+    var labelID: RemailLabelID { RemailLabelID(mailbox: mailboxID, serverID: id) }
+
+    /// `ownEmail` is the address the account signed in as. Two mailboxes can
+    /// each have a "Receipts"; a linked mailbox's label says whose it is.
+    func label(accountID: String, ownEmail: String) -> MailLabel {
+        var shown = name
+        if let email = mailboxEmail, !email.isEmpty, email.caseInsensitiveCompare(ownEmail) != .orderedSame {
+            shown += " (\(email))"
+        }
+        return MailLabel(accountID: accountID, labelID: labelID.encoded, name: shown,
+                         colorHex: RemailColor.hex(color))
+    }
+}
+
+struct RemailWireLabels: Decodable {
+    var labels: [RemailWireLabel]
+
+    enum CodingKeys: String, CodingKey { case labels }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        labels = (c.lenient([RemailLossy<RemailWireLabel>].self, .labels) ?? []).compactMap(\.value)
+    }
+}
+
+struct RemailWireLabelCreated: Decodable {
+    var label: RemailWireLabel
+}
+
+/// `POST /api/mail/messages/{id}/labels`: the message's labels after the change.
+struct RemailWireMessageLabels: Decodable {
+    var labels: [String]
+
+    enum CodingKeys: String, CodingKey { case labels }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        labels = (c.lenient([RemailLossy<RemailWireSummary.Label>].self, .labels) ?? []).compactMap { $0.value?.id }
     }
 }
 

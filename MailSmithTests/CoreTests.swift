@@ -50,6 +50,15 @@ final class FakeProvider: MailProvider, @unchecked Sendable {
     }
     func send(_ message: OutgoingMessage) async throws { lock.withLock { _sent.append(message) } }
     func sendAddresses() async throws -> [EmailAddress] { [EmailAddress(email: account.email)] }
+    var labelList: [MailLabel] = []
+    var labelMessages: [String: [MessageSummary]] = [:]
+    func labels() async throws -> [MailLabel] { labelList }
+    func messages(labelID: String, limit: Int) async throws -> [MessageSummary] { labelMessages[labelID] ?? [] }
+    func createLabel(name: String) async throws -> MailLabel {
+        let label = MailLabel(accountID: account.id, labelID: "new-" + name, name: name)
+        labelList.append(label)
+        return label
+    }
 }
 
 struct FakeAI: AIEngine {
@@ -94,6 +103,17 @@ final class HTMLTextTests: XCTestCase {
         XCTAssertEqual(HTMLText.plain(from: "before" + scripts), "before")
         XCTAssertEqual(HTMLText.plain(from: "before" + comments), "before")
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testBareAmpersandsAreLinear() {
+        let text = String(repeating: "x=1&y=2 ", count: 100_000)
+        let start = Date()
+        XCTAssertEqual(HTMLText.decodeEntities(text), text)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testUnclosedHeadKeepsTheBody() {
+        XCTAssertEqual(HTMLText.plain(from: "<html><head><meta charset=utf-8><body><p>Hello</p>"), "Hello")
     }
 
     func testUnknownEntityIsLeftAlone() {
@@ -270,6 +290,37 @@ final class AppModelTests: XCTestCase {
         model.refresh()
         try await waitUntil("second pass") { provider.cursors.count >= 2 && !model.isSyncing }
         XCTAssertEqual(Array(provider.cursors.prefix(2)), [nil, "c1"])
+    }
+
+    func testLabelViewFollowsTheServerAndLabelActionsAreOptimistic() async throws {
+        let account = Account(id: "a1", kind: .remail, email: "a@remail.foo")
+        var kept = summary("m1", date: 1); kept.labels = ["L1"]
+        var dropped = summary("m2", folder: .archive, date: 2); dropped.labels = ["L1"]
+        var trashed = summary("m3", folder: .trash, date: 3); trashed.labels = ["L1"]
+        let provider = FakeProvider(account: account, syncs: [
+            .success(SyncDelta(upserts: [kept, dropped, trashed, summary("m4", date: 4)], nextCursor: "c")),
+        ])
+        let label = MailLabel(accountID: "a1", labelID: "L1", name: "Receipts", colorHex: "#22c55e")
+        provider.labelList = [label]
+        provider.labelMessages["L1"] = [kept]   // m2 lost the label on another device
+        let model = try await makeModel(provider)
+        await model.start()
+        try await waitUntil("labels") { model.labels == [label] && !model.isSyncing }
+
+        model.labelFilter = label
+        try await waitUntil("label view") { model.threads.map(\.threadID) == ["m1"] }
+        let m2 = try await model.store.message(MessageRef(accountID: "a1", id: "m2"))
+        XCTAssertEqual(m2?.labels, [])
+
+        await model.perform(.addLabel("L1"), on: [MessageRef(accountID: "a1", id: "m4")])
+        XCTAssertEqual(model.threads.map(\.threadID), ["m4", "m1"])
+        await model.perform(.removeLabel("L1"), on: [MessageRef(accountID: "a1", id: "m1")])
+        XCTAssertEqual(model.threads.map(\.threadID), ["m4"])
+        XCTAssertEqual(provider.applied.map(\.0), [.addLabel("L1"), .removeLabel("L1")])
+
+        provider.applyError = MailError.http(status: 500, message: "no")
+        await model.perform(.removeLabel("L1"), on: [MessageRef(accountID: "a1", id: "m4")])
+        XCTAssertEqual(model.threads.map(\.threadID), ["m4"])
     }
 
     func testCategoryFilterAndTriage() async throws {

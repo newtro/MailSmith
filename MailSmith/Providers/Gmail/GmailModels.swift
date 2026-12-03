@@ -76,6 +76,22 @@ struct GmailSendAsList: Decodable {
     var sendAs: [Alias]?
 }
 
+struct GmailLabel: Decodable {
+    struct Color: Decodable {
+        var backgroundColor: String?
+        var textColor: String?
+    }
+    var id: String
+    var name: String?
+    /// `system` or `user`.
+    var type: String?
+    var color: Color?
+}
+
+struct GmailLabelList: Decodable {
+    var labels: [GmailLabel]?
+}
+
 struct GmailEmpty: Decodable {}
 
 // MARK: - Mapping to app models
@@ -90,6 +106,37 @@ enum GmailMapping {
         if labels.contains("INBOX") { return .inbox }
         if labels.contains("SENT") { return .sent }
         return .archive
+    }
+
+    /// Gmail's own labels: folders, flags and the inbox tabs. Everything else
+    /// on a message is a label the user made.
+    static let systemLabelIDs: Set<String> = [
+        "INBOX", "SENT", "DRAFT", "TRASH", "SPAM", "UNREAD", "STARRED", "IMPORTANT", "CHAT",
+        "SCHEDULED", "OUTBOX", "SNOOZED", "MUTED", "ALL", "BLOCKED", "PHISHING", "OPENED",
+    ]
+
+    static func isUserLabel(_ id: String) -> Bool {
+        !systemLabelIDs.contains(id) && !id.hasPrefix("CATEGORY_") && !id.hasPrefix("^")
+    }
+
+    /// The user label ids among a message's `labelIds`, in the order given.
+    static func userLabelIDs(_ labelIDs: [String]) -> [String] {
+        labelIDs.filter(isUserLabel)
+    }
+
+    /// Nil for a system label. Nested names ("Parent/Child") are kept whole.
+    static func label(from label: GmailLabel, account: Account) -> MailLabel? {
+        guard label.type?.lowercased() == "user" || (label.type == nil && isUserLabel(label.id)) else { return nil }
+        return MailLabel(accountID: account.id, labelID: label.id, name: label.name ?? label.id,
+                         colorHex: hexColor(label.color?.backgroundColor))
+    }
+
+    /// `#rrggbb` (what Gmail sends) as `#RRGGBB`.
+    static func hexColor(_ raw: String?) -> String? {
+        guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6, value.allSatisfy(\.isHexDigit) else { return nil }
+        return "#" + value.uppercased()
     }
 
     static func summary(from message: GmailMessage, account: Account) -> MessageSummary {
@@ -114,7 +161,7 @@ enum GmailMapping {
             isRead: !labels.contains("UNREAD"),
             isStarred: labels.contains("STARRED"),
             hasAttachments: hasAttachments(payload),
-            labels: [])
+            labels: userLabelIDs(labels))
     }
 
     /// True when a part carries a filename. `format=metadata` normally omits the

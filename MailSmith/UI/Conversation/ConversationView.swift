@@ -93,6 +93,7 @@ struct ConversationView: View {
             }
             .font(.callout)
             .foregroundStyle(.secondary)
+            labelLine
             if let triage = row.triage, !triage.summary.isEmpty {
                 Label(triage.summary, systemImage: "sparkles")
                     .font(.callout)
@@ -102,6 +103,23 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 2)
         .padding(.bottom, 4)
+    }
+
+    /// The conversation's labels, each removable, and the menu that adds more.
+    private var labelLine: some View {
+        let labels = LabelDisplay.labels(on: row.messages, known: model.labels(for: row.accountID))
+        return FlowLayout(spacing: 6, lineSpacing: 4) {
+            ForEach(labels) { label in
+                LabelChip(label: label, maxWidth: nil) {
+                    ui.removeLabel(label, from: [row], model: model)
+                }
+            }
+            LabelMenu(rows: [row], model: model)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .font(.callout)
+                .help("Add or remove labels")
+        }
     }
 
     private func toggle(_ id: MessageRef) {

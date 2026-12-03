@@ -207,7 +207,48 @@ struct GmailProvider: MailProvider {
             try await move(messageIDs, to: folder)
         case .deleteForever:
             throw MailError.unsupported("Gmail empties Trash itself after 30 days.")
+        case .addLabel(let label):
+            try await batchModify(messageIDs, add: [label], remove: [])
+        case .removeLabel(let label):
+            try await batchModify(messageIDs, add: [], remove: [label])
         }
+    }
+
+    // MARK: Labels
+
+    /// The user's own labels, by name the way Gmail's sidebar sorts them
+    /// (so "Parent" comes right before "Parent/Child").
+    func labels() async throws -> [MailLabel] {
+        let list: GmailLabelList = try await client.get("labels")
+        return (list.labels ?? [])
+            .compactMap { GmailMapping.label(from: $0, account: account) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// `messages.list` leaves Spam and Trash out unless asked, which is what a label view wants.
+    func messages(labelID: String, limit: Int) async throws -> [MessageSummary] {
+        guard limit > 0 else { return [] }
+        var ids: [String] = []
+        var pageToken: String?
+        repeat {
+            var query = [("labelIds", labelID), ("maxResults", String(min(limit - ids.count, 500)))]
+            if let pageToken { query.append(("pageToken", pageToken)) }
+            let list: GmailMessageList = try await client.get("messages", query: query)
+            let page = (list.messages ?? []).map(\.id)
+            ids.append(contentsOf: page)
+            pageToken = page.isEmpty ? nil : list.nextPageToken.flatMap { $0.isEmpty ? nil : $0 }
+        } while pageToken != nil && ids.count < limit
+        return try await fetchSummaries(Array(ids.prefix(limit))).found
+    }
+
+    func createLabel(name: String) async throws -> MailLabel {
+        let created: GmailLabel = try await client.post("labels", json: [
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show",
+        ])
+        return MailLabel(accountID: account.id, labelID: created.id, name: created.name ?? name,
+                         colorHex: GmailMapping.hexColor(created.color?.backgroundColor))
     }
 
     /// TRASH is only entered and left through `messages.trash` / `messages.untrash`;

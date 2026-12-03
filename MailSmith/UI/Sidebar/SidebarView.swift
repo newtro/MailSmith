@@ -6,6 +6,9 @@ struct SidebarView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var ui = UIState.shared
     @Environment(\.openSettings) private var openSettings
+    @AppStorage("sidebarLabelsExpanded") private var labelsExpanded = true
+    /// Accounts whose labels are folded away in the unified view.
+    @State private var collapsedLabelAccounts: Set<String> = []
 
     private var scopeUnread: Int {
         switch model.scope {
@@ -19,7 +22,7 @@ struct SidebarView: View {
             Section("Accounts") {
                 SidebarRow(title: "All Inboxes", systemImage: "tray.2",
                            badge: model.totalUnread, isSelected: model.scope == .all) {
-                    model.scope = .all
+                    ui.select(scope: .all, model: model)
                 }
                 ForEach(model.accounts) { account in
                     accountRow(account)
@@ -37,14 +40,14 @@ struct SidebarView: View {
                 ForEach(FolderRole.allCases) { folder in
                     SidebarRow(title: folder.title, systemImage: folder.systemImage,
                                badge: folder == .inbox ? scopeUnread : 0,
-                               isSelected: model.folder == folder) {
-                        model.folder = folder
+                               isSelected: !inLabelView && model.folder == folder) {
+                        ui.select(folder: folder, model: model)
                     }
                 }
-                SidebarRow(title: "Starred Only", systemImage: model.starredOnly ? "star.fill" : "star",
-                           iconTint: model.starredOnly ? .yellow : nil,
-                           isSelected: model.starredOnly) {
-                    model.starredOnly.toggle()
+                SidebarRow(title: "Starred Only", systemImage: starredActive ? "star.fill" : "star",
+                           iconTint: starredActive ? .yellow : nil,
+                           isSelected: starredActive) {
+                    ui.toggleStarredOnly(model: model)
                 }
                 .help("Show only starred mail in the selected mailbox")
                 .accessibilityAddTraits(.isToggle)
@@ -53,17 +56,21 @@ struct SidebarView: View {
             if model.folder == .inbox {
                 Section("Triage") {
                     SidebarRow(title: "Everything", systemImage: "line.3.horizontal.decrease.circle",
-                               isSelected: model.categoryFilter == nil) {
-                        model.categoryFilter = nil
+                               isSelected: !inLabelView && model.categoryFilter == nil) {
+                        ui.select(category: nil, model: model)
                     }
                     ForEach(TriageCategory.allCases) { category in
                         SidebarRow(title: category.title, systemImage: category.systemImage,
                                    iconTint: category.tint,
-                                   isSelected: model.categoryFilter == category) {
-                            model.categoryFilter = category
+                                   isSelected: !inLabelView && model.categoryFilter == category) {
+                            ui.select(category: category, model: model)
                         }
                     }
                 }
+            }
+
+            if !model.accounts.isEmpty {
+                labelsSection
             }
         }
         .listStyle(.sidebar)
@@ -89,7 +96,7 @@ struct SidebarView: View {
                                   .accessibilityLabel("Sign in again to \(account.email)")
                               }
                           }) {
-            model.scope = .account(account.id)
+            ui.select(scope: .account(account.id), model: model)
         }
         .help(account.displayName.isEmpty
               ? "\(account.email) — \(account.kind.displayName)"
@@ -100,6 +107,102 @@ struct SidebarView: View {
             }
             Button("Account Settings…") { openSettings() }
         }
+    }
+
+    // MARK: Labels
+
+    /// A label view replaces the folder view, so the mailbox, starred and
+    /// triage rows are not "on" while one is showing.
+    private var inLabelView: Bool { model.labelFilter != nil }
+    private var starredActive: Bool { model.starredOnly && !inLabelView }
+
+    /// Collapsible, so a long label list does not bury the rest of the
+    /// sidebar. In the unified view each account's labels sit under its name.
+    private var labelsSection: some View {
+        let groups = LabelDisplay.groups(labels: model.labels, accounts: model.accounts, scope: model.scope)
+        let showAccounts = groups.count > 1
+        return Section(isExpanded: $labelsExpanded) {
+            ForEach(groups) { group in
+                let collapsed = showAccounts && collapsedLabelAccounts.contains(group.account.id)
+                if showAccounts {
+                    labelAccountHeader(group, collapsed: collapsed)
+                }
+                if !collapsed {
+                    ForEach(group.nodes) { node in
+                        labelRow(node)
+                    }
+                }
+            }
+            Button {
+                newLabel()
+            } label: {
+                Label("New Label…", systemImage: "plus")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        } header: {
+            Text("Labels")
+                .contextMenu { Button("New Label…") { newLabel() } }
+        }
+    }
+
+    private func labelRow(_ node: LabelNode) -> some View {
+        SidebarRow(title: node.title, isSelected: model.labelFilter?.id == node.label.id,
+                   leading: {
+                       LabelDot(label: node.label)
+                           .frame(width: 18)
+                           .padding(.leading, CGFloat(min(node.depth, 4)) * 12)
+                   },
+                   trailing: { EmptyView() }) {
+            ui.select(label: node.label, model: model)
+        }
+        .help(node.label.name)
+        .contextMenu {
+            Button("New Label…") { newLabel(accountID: node.label.accountID) }
+        }
+    }
+
+    private func labelAccountHeader(_ group: LabelGroup, collapsed: Bool) -> some View {
+        Button {
+            if collapsed {
+                collapsedLabelAccounts.remove(group.account.id)
+            } else {
+                collapsedLabelAccounts.insert(group.account.id)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 10)
+                    .accessibilityHidden(true)
+                AccountDot(account: group.account, size: 7)
+                Text(group.account.email)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if collapsed {
+                    Text("\(group.nodes.count)")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(collapsed ? "Show the labels of \(group.account.email)" : "Hide the labels of \(group.account.email)")
+        .accessibilityLabel("Labels of \(group.account.email)")
+        .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
+        .contextMenu {
+            Button("New Label…") { newLabel(accountID: group.account.id) }
+        }
+    }
+
+    /// With no account given, the scope's account — or, in the unified view
+    /// with several accounts, the sheet asks.
+    private func newLabel(accountID: String? = nil) {
+        let fixed = accountID ?? model.scope.accountID ?? (model.accounts.count == 1 ? model.accounts.first?.id : nil)
+        ui.labelSheet = NewLabelRequest(accountID: fixed)
     }
 
     // MARK: Status

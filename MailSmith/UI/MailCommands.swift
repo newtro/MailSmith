@@ -81,6 +81,10 @@ struct MailCommands: Commands {
             }
             .keyboardShortcut("l", modifiers: [.command, .shift])
             .disabled(none)
+
+            Divider()
+
+            LabelMenu(rows: rows, model: model, isBlocked: none)
         }
     }
 }

@@ -24,6 +24,8 @@ final class UIState: ObservableObject {
     /// Selected rows of the thread list (`ThreadRow.id`).
     @Published var selection: Set<String> = []
     @Published var accountSheet: AccountSheetRequest?
+    /// The "New Label…" sheet, when something asked for it.
+    @Published var labelSheet: NewLabelRequest?
     /// Bumped by Find (⌘F); the thread list focuses its search field.
     @Published var searchFocusRequest = 0
     @Published var isSearchFocused = false
@@ -40,6 +42,7 @@ final class UIState: ObservableObject {
 
     private var drafts: [UUID: ComposeDraft] = [:]
     private var ownAddressCache: [String: [EmailAddress]] = [:]
+    private var labelChangesInFlight: Set<String> = []
 
     static let composeWindowID = "compose"
 
@@ -60,6 +63,48 @@ final class UIState: ObservableObject {
         if kept != selection { selection = kept }
     }
 
+    // MARK: What the list shows
+
+    // The sidebar's choices. A label view replaces the folder view, so
+    // picking anything else leaves it, and picking a label moves the scope to
+    // the label's account (compose defaults and badges follow the scope).
+
+    func select(scope: AccountScope, model: AppModel) {
+        model.labelFilter = nil
+        model.scope = scope
+    }
+
+    func select(folder: FolderRole, model: AppModel) {
+        model.labelFilter = nil
+        model.folder = folder
+    }
+
+    func select(category: TriageCategory?, model: AppModel) {
+        model.labelFilter = nil
+        model.categoryFilter = category
+    }
+
+    /// Coming from a label view, Starred always turns the filter on.
+    func toggleStarredOnly(model: AppModel) {
+        if model.labelFilter != nil {
+            model.labelFilter = nil
+            model.starredOnly = true
+        } else {
+            model.starredOnly.toggle()
+        }
+    }
+
+    func select(label: MailLabel, model: AppModel) {
+        model.scope = .account(label.accountID)
+        model.labelFilter = label
+    }
+
+    /// The label whose mail the list is showing — not while searching, which
+    /// replaces the list.
+    func viewedLabel(in model: AppModel) -> MailLabel? {
+        model.searchText.trimmingCharacters(in: .whitespaces).isEmpty ? model.labelFilter : nil
+    }
+
     // MARK: Actions on rows
 
     /// Applies an action to rows. When the action takes them out of the list,
@@ -75,7 +120,8 @@ final class UIState: ObservableObject {
             refs = deletableDrafts(rows, model: model)
             guard !refs.isEmpty else { return }
         }
-        if removesFromList(action, model: model) {
+        if Self.removesFromList(action, starredOnly: model.starredOnly,
+                                viewedLabelID: viewedLabel(in: model)?.labelID) {
             let removed = Set(rows.map(\.id))
             if !selection.isDisjoint(with: removed) {
                 selection = nextSelection(afterRemoving: removed, in: model.threads)
@@ -88,11 +134,53 @@ final class UIState: ObservableObject {
         perform(action, on: selectedRows(in: model), model: model)
     }
 
-    private func removesFromList(_ action: MessageAction, model: AppModel) -> Bool {
+    /// Whether an action takes its rows out of the list being shown. A label
+    /// view holds mail from every folder but Junk and Trash, so there a move
+    /// only removes a row when it goes to one of those — and taking the viewed
+    /// label off does.
+    nonisolated static func removesFromList(_ action: MessageAction, starredOnly: Bool,
+                                            viewedLabelID: String?) -> Bool {
         switch action {
-        case .move, .deleteForever: return true
-        case .star(let on): return !on && model.starredOnly
-        case .markRead: return false
+        case .deleteForever: return true
+        case .move(let folder): return viewedLabelID == nil || folder == .junk || folder == .trash
+        case .star(let on): return !on && starredOnly && viewedLabelID == nil
+        case .markRead, .addLabel: return false
+        case .removeLabel(let id): return viewedLabelID == id
+        }
+    }
+
+    // MARK: Labels
+
+    /// Choosing a label in a "Label" menu: on every selected message → off;
+    /// otherwise on, for the messages that lack it.
+    func toggleLabel(_ label: MailLabel, on rows: [ThreadRow], model: AppModel) {
+        let own = rows.filter { $0.accountID == label.accountID }
+        guard let change = LabelDisplay.toggle(label.labelID, in: own.flatMap(\.messages)) else { return }
+        applyLabelChange(change.action, to: change.refs, rows: own, model: model)
+    }
+
+    /// The x on a label chip.
+    func removeLabel(_ label: MailLabel, from rows: [ThreadRow], model: AppModel) {
+        let own = rows.filter { $0.accountID == label.accountID }
+        let refs = own.flatMap(\.messages).filter { $0.labels.contains(label.labelID) }.map(\.ref)
+        applyLabelChange(.removeLabel(label.labelID), to: refs, rows: own, model: model)
+    }
+
+    private func applyLabelChange(_ action: MessageAction, to refs: [MessageRef], rows: [ThreadRow], model: AppModel) {
+        guard !refs.isEmpty else { return }
+        // The same change asked for again before the first has landed (a menu
+        // item reporting twice, a double click) is one change.
+        let key = "\(action)|" + refs.map(\.key).sorted().joined(separator: ",")
+        guard labelChangesInFlight.insert(key).inserted else { return }
+        if Self.removesFromList(action, starredOnly: model.starredOnly, viewedLabelID: viewedLabel(in: model)?.labelID) {
+            let removed = Set(rows.map(\.id))
+            if !selection.isDisjoint(with: removed) {
+                selection = nextSelection(afterRemoving: removed, in: model.threads)
+            }
+        }
+        Task {
+            await model.perform(action, on: refs)
+            labelChangesInFlight.remove(key)
         }
     }
 
@@ -167,8 +255,9 @@ final class UIState: ObservableObject {
     func archive(_ rows: [ThreadRow], model: AppModel) {
         let refs = Self.archivableRefs(rows)
         guard !refs.isEmpty else { return }
-        // A row leaves the list only when every message in it moves.
-        let removed = Set(rows.filter { row in
+        // A row leaves the list only when every message in it moves — and
+        // never leaves a label view, which shows archived mail too.
+        let removed = viewedLabel(in: model) != nil ? [] : Set(rows.filter { row in
             row.messages.allSatisfy { Self.archivableFolders.contains($0.folder) }
         }.map(\.id))
         if !selection.isDisjoint(with: removed) {

@@ -27,6 +27,9 @@ struct RootView: View {
         .sheet(item: $ui.accountSheet) { request in
             AddAccountSheet(request: request)
         }
+        .sheet(item: $ui.labelSheet) { request in
+            NewLabelSheet(request: request)
+        }
         .confirmationDialog(
             ui.pendingDeleteDrafts.count == 1 ? "Delete this draft?" : "Delete \(ui.pendingDeleteDrafts.count) drafts?",
             isPresented: Binding(get: { !ui.pendingDeleteDrafts.isEmpty },

@@ -59,6 +59,11 @@ actor MailStore {
         CREATE TABLE IF NOT EXISTS triage (account_id TEXT NOT NULL, id TEXT NOT NULL, category TEXT NOT NULL,
             summary TEXT NOT NULL, PRIMARY KEY (account_id, id));
         CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS labels (account_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+            json BLOB NOT NULL, PRIMARY KEY (account_id, id));
+        CREATE TABLE IF NOT EXISTS message_labels (account_id TEXT NOT NULL, message_id TEXT NOT NULL,
+            label_id TEXT NOT NULL, PRIMARY KEY (account_id, message_id, label_id));
+        CREATE INDEX IF NOT EXISTS message_labels_label ON message_labels (account_id, label_id);
         """
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
             throw StoreError.sqlite(String(cString: sqlite3_errmsg(db)))
@@ -97,6 +102,8 @@ actor MailStore {
         try run("DELETE FROM messages WHERE account_id = ?1", [.text(accountID)])
         try run("DELETE FROM bodies WHERE account_id = ?1", [.text(accountID)])
         try run("DELETE FROM triage WHERE account_id = ?1", [.text(accountID)])
+        try run("DELETE FROM labels WHERE account_id = ?1", [.text(accountID)])
+        try run("DELETE FROM message_labels WHERE account_id = ?1", [.text(accountID)])
         try run("DELETE FROM kv WHERE key = ?1", [.text("cursor." + accountID)])
     }
 
@@ -137,6 +144,12 @@ actor MailStore {
                   m.from.name.map(Bind.text) ?? .null, .text(m.from.email), .text(m.subject), .text(m.snippet),
                   .double(m.date.timeIntervalSince1970), .int(m.isRead ? 1 : 0), .int(m.isStarred ? 1 : 0),
                   .int(m.hasAttachments ? 1 : 0), .blob(try JSONEncoder().encode(m))])
+        try run("DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2",
+                [.text(m.ref.accountID), .text(m.ref.id)])
+        for label in Set(m.labels) {
+            try run("INSERT INTO message_labels (account_id, message_id, label_id) VALUES (?1, ?2, ?3)",
+                    [.text(m.ref.accountID), .text(m.ref.id), .text(label)])
+        }
     }
 
     func remove(_ refs: [MessageRef]) throws {
@@ -147,6 +160,7 @@ actor MailStore {
         for table in ["messages", "bodies", "triage"] {
             try run("DELETE FROM \(table) WHERE account_id = ?1 AND id = ?2", [.text(ref.accountID), .text(ref.id)])
         }
+        try run("DELETE FROM message_labels WHERE account_id = ?1 AND message_id = ?2", [.text(ref.accountID), .text(ref.id)])
     }
 
     // MARK: Reading
@@ -159,6 +173,34 @@ actor MailStore {
         if starredOnly { sql += " AND is_starred = 1" }
         sql += " ORDER BY date DESC LIMIT \(limit)"
         return try query(sql, binds) { try Self.decode(MessageSummary.self, $0, 0) }
+    }
+
+    /// Cached messages carrying a label, newest first, from every folder except junk and trash.
+    func messages(label: MailLabel, limit: Int = 2000) throws -> [MessageSummary] {
+        try query("""
+            SELECT m.json FROM messages m JOIN message_labels l
+                ON l.account_id = m.account_id AND l.message_id = m.id
+            WHERE l.account_id = ?1 AND l.label_id = ?2 AND m.folder NOT IN ('junk', 'trash')
+            ORDER BY m.date DESC LIMIT \(limit)
+            """, [.text(label.accountID), .text(label.labelID)]) { try Self.decode(MessageSummary.self, $0, 0) }
+    }
+
+    // MARK: Labels
+
+    /// Every account's labels, in each provider's order.
+    func labels() throws -> [MailLabel] {
+        try query("SELECT json FROM labels ORDER BY account_id, position") { try Self.decode(MailLabel.self, $0, 0) }
+    }
+
+    /// Replaces an account's label list with what the provider has now.
+    func replaceLabels(accountID: String, with labels: [MailLabel]) throws {
+        try transaction {
+            try run("DELETE FROM labels WHERE account_id = ?1", [.text(accountID)])
+            for (position, label) in labels.enumerated() {
+                try run("INSERT OR REPLACE INTO labels (account_id, id, position, json) VALUES (?1, ?2, ?3, ?4)",
+                        [.text(accountID), .text(label.labelID), .int(position), .blob(try JSONEncoder().encode(label))])
+            }
+        }
     }
 
     /// Every cached message of one conversation, oldest first, across folders.

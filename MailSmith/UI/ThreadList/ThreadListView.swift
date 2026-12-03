@@ -11,6 +11,8 @@ struct ThreadListView: View {
     private var query: String { model.searchText.trimmingCharacters(in: .whitespaces) }
     private var isSearching: Bool { !query.isEmpty }
     private var isUnified: Bool { model.scope == .all && model.accounts.count > 1 }
+    /// The label whose mail the list shows instead of a folder.
+    private var viewedLabel: MailLabel? { isSearching ? nil : model.labelFilter }
 
     private var aiReady: Bool {
         if case .ready = model.aiStatus { return true }
@@ -19,6 +21,7 @@ struct ThreadListView: View {
 
     private var title: String {
         if isSearching { return "Search Results" }
+        if let label = viewedLabel { return label.name }
         if model.starredOnly { return "Starred — \(model.folder.title)" }
         if model.folder == .inbox, let category = model.categoryFilter { return category.title }
         return model.folder.title
@@ -55,14 +58,27 @@ struct ThreadListView: View {
 
     // MARK: List
 
+    /// Sent and Drafts list who the mail is to. A label view mixes folders,
+    /// so there it goes by where the row's newest message is.
+    private func showsRecipients(_ row: ThreadRow) -> Bool {
+        if isSearching { return false }
+        let folder = viewedLabel == nil ? model.folder : row.latest.folder
+        return folder == .sent || folder == .drafts
+    }
+
     private var list: some View {
-        List(selection: $ui.selection) {
+        let viewedLabel = viewedLabel
+        let labelsByAccount = Dictionary(grouping: model.labels, by: \.accountID)
+        return List(selection: $ui.selection) {
             ForEach(model.threads) { row in
                 ThreadRowView(
                     row: row,
                     account: model.account(row.accountID),
                     showAccount: isUnified,
-                    showRecipients: !isSearching && (model.folder == .sent || model.folder == .drafts))
+                    showRecipients: showsRecipients(row),
+                    labels: LabelDisplay.chips(on: row.messages, known: labelsByAccount[row.accountID] ?? [],
+                                               excluding: viewedLabel?.labelID),
+                    folderBadge: LabelDisplay.folderBadge(for: row.latest.folder, inLabelView: viewedLabel != nil))
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         Button {
                             ui.toggleRead([row], model: model)
@@ -161,6 +177,9 @@ struct ThreadListView: View {
             } description: {
                 Text("Checking for mail…")
             }
+        } else if let label = viewedLabel {
+            ContentUnavailableView("No Mail Labelled “\(label.name)”", systemImage: "tag",
+                                   description: Text("Mail you give this label appears here, whichever mailbox it is in."))
         } else if model.folder == .inbox, let category = model.categoryFilter {
             ContentUnavailableView(
                 "Nothing in \(category.title)", systemImage: category.systemImage,

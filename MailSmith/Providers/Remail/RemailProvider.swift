@@ -245,7 +245,7 @@ final class RemailProvider: MailProvider {
         // A draft is not a message: it has no read/star/folder state, only existence.
         if !drafts.isEmpty {
             switch action {
-            case .markRead, .star:
+            case .markRead, .star, .addLabel, .removeLabel:
                 break
             case .move(.trash), .deleteForever:
                 for draft in drafts {
@@ -261,6 +261,12 @@ final class RemailProvider: MailProvider {
         }
         guard !messages.isEmpty else { return }
 
+        switch action {
+        case .addLabel(let label): return try await relabel(messages, add: [RemailLabelID(label)])
+        case .removeLabel(let label): return try await relabel(messages, remove: [RemailLabelID(label)])
+        default: break
+        }
+
         var change: [String: Any] = [:]
         switch action {
         case .markRead(let read): change["read"] = read
@@ -273,6 +279,8 @@ final class RemailProvider: MailProvider {
         case .deleteForever:
             // The server has no endpoint that destroys a message; Trash is as far as it goes.
             throw MailError.unsupported("Remail keeps deleted mail in Trash; it cannot delete a message permanently.")
+        case .addLabel, .removeLabel:
+            return // Handled above.
         }
 
         // One message: the per-message route, pinned to its mailbox (a miss is a 404).
@@ -296,6 +304,90 @@ final class RemailProvider: MailProvider {
         // Ids stored without a mailbox resolve to any accessible row, own first.
         for id in messages where id.mailbox == nil {
             try await client.send("POST", "/api/mail/messages/\(RemailClient.segment(id.serverID))/state", json: change)
+        }
+    }
+
+    // MARK: Labels
+
+    /// Every accessible mailbox's labels: own mailbox first, then linked ones,
+    /// each sorted by name (the server's order).
+    func labels() async throws -> [MailLabel] {
+        let wire = try await client.get(RemailWireLabels.self, "/api/mail/labels", query: [("mailbox", "all")])
+        var seen = Set<String>()
+        return wire.labels.compactMap { label in
+            let mapped = label.label(accountID: account.id, ownEmail: account.email)
+            return seen.insert(mapped.labelID).inserted ? mapped : nil
+        }
+    }
+
+    /// A label view. With `label` and the default folder the server lists the
+    /// label's mail in Inbox, Archive and Sent, which is exactly "every folder
+    /// but junk and trash". (`folder=all` would add Spam and Trash; drafts
+    /// cannot carry a label.)
+    func messages(labelID: String, limit: Int) async throws -> [MessageSummary] {
+        guard limit > 0 else { return [] }
+        let label = RemailLabelID(labelID)
+        var out: [MessageSummary] = []
+        var seen = Set<String>()
+        var cursor: String?
+        repeat {
+            let page = try await client.get(RemailWireList.self, "/api/mail/messages", query: [
+                ("label", label.serverID), ("folder", "inbox"),
+                // A label's mail is all in the label's own mailbox.
+                ("mailbox", label.mailbox ?? "all"),
+                ("limit", String(min(limit - out.count, Self.pageSize))), ("cursor", cursor),
+            ])
+            for message in page.messages.map({ remember($0) }) where seen.insert(message.ref.id).inserted {
+                out.append(message)
+            }
+            cursor = page.messages.isEmpty ? nil : page.nextCursor
+        } while cursor != nil && out.count < limit
+        return Array(out.prefix(limit))
+    }
+
+    /// Created in the login's own mailbox, with the server's default colour.
+    func createLabel(name: String) async throws -> MailLabel {
+        let data = try await client.send("POST", "/api/mail/labels",
+                                         json: ["name": name.trimmingCharacters(in: .whitespacesAndNewlines)])
+        return try RemailClient.decode(RemailWireLabelCreated.self, from: data).label
+            .label(accountID: account.id, ownEmail: account.email)
+    }
+
+    /// Attaches / detaches labels one message at a time: the server has no
+    /// bulk label route that leaves the folder alone (`move-to-label` archives).
+    /// Label changes are not reported by `/changes`, so the answer (the
+    /// message's labels afterwards) is what keeps this provider's memory right.
+    private func relabel(_ messages: [RemailMessageID], add: [RemailLabelID] = [],
+                         remove: [RemailLabelID] = []) async throws {
+        // A message only takes labels of its own mailbox; the server answers
+        // anything else with a 400. Refuse before changing some and not others.
+        for label in add + remove {
+            guard let owner = label.mailbox else { continue }
+            if messages.contains(where: { $0.mailbox != nil && $0.mailbox != owner }) {
+                throw MailError.unsupported("That label belongs to a different mailbox than the message.")
+            }
+        }
+        var start = 0
+        while start < messages.count {
+            let batch = messages[start..<min(start + 6, messages.count)]
+            start += batch.count
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for id in batch {
+                    group.addTask {
+                        var body: [String: Any] = [:]
+                        if !add.isEmpty { body["add"] = add.map(\.serverID) }
+                        if !remove.isEmpty { body["remove"] = remove.map(\.serverID) }
+                        if let mailbox = id.mailbox { body["mailbox"] = mailbox }
+                        let data = try await self.client.send(
+                            "POST", "/api/mail/messages/\(RemailClient.segment(id.serverID))/labels", json: body)
+                        guard let after = try? RemailClient.decode(RemailWireMessageLabels.self, from: data),
+                              var known = self.memory.summary(id.encoded) else { return }
+                        known.labels = after.labels.map { RemailLabelID(mailbox: id.mailbox, serverID: $0).encoded }
+                        self.memory.store(known)
+                    }
+                }
+                try await group.waitForAll()
+            }
         }
     }
 

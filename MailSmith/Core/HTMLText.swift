@@ -15,6 +15,7 @@ enum HTMLText {
         var out = ""
         out.reserveCapacity(source.utf8.count / 2)
         var i = source.startIndex
+        var unclosed: Set<String> = []
         scan: while i < end {
             guard let lt = source[i...].firstIndex(of: "<") else { out += source[i...]; break }
             out += source[i..<lt]
@@ -42,9 +43,16 @@ enum HTMLText {
                 if blockTags.contains(name) { out += "\n" }
             } else if name == "br" {
                 out += "\n"
-            } else if skippedElements.contains(name) {
+            } else if skippedElements.contains(name), !unclosed.contains(name) {
                 guard let close = source.range(of: "</" + name, options: .caseInsensitive, range: i..<end),
-                      let closeEnd = source[close.upperBound...].firstIndex(of: ">") else { break scan }
+                      let closeEnd = source[close.upperBound...].firstIndex(of: ">") else {
+                    // Unclosed script/style swallows the rest, as in a browser. An
+                    // unclosed <head>/<title> (optional end tags stripped) must not
+                    // take the body with it; remember it so it is searched for once.
+                    if name == "script" || name == "style" { break scan }
+                    unclosed.insert(name)
+                    continue
+                }
                 out += " "
                 i = source.index(after: closeEnd)
             }
@@ -69,7 +77,9 @@ enum HTMLText {
         while let amp = rest.firstIndex(of: "&") {
             out += rest[..<amp]
             let after = rest[rest.index(after: amp)...]
-            if let semi = after.firstIndex(of: ";"), after.distance(from: after.startIndex, to: semi) <= 10 {
+            // Look only as far as an entity can reach: a search to the next ";" anywhere
+            // would make a body full of bare "&" quadratic.
+            if let semi = after.prefix(11).firstIndex(of: ";") {
                 let name = String(after[..<semi])
                 var replacement: String?
                 if name.hasPrefix("#x") || name.hasPrefix("#X") {

@@ -84,6 +84,8 @@ struct DetailView: View {
             }
             .help("Move to another mailbox")
             .disabled(none)
+            LabelMenu(rows: rows, model: model)
+                .help(LabelMenu.help(for: rows, model: model))
         }
         ToolbarItemGroup {
             let anyUnread = rows.contains { $0.isUnread }

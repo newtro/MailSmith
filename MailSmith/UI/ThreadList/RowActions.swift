@@ -30,6 +30,7 @@ struct RowActionsMenu: View {
             Button("Move to Trash") { ui.perform(.move(.trash), on: rows, model: model) }
         }
         MoveMenu(rows: rows)
+        LabelMenu(rows: rows, model: model)
         if !drafts.isEmpty {
             Divider()
             Button(drafts.count == 1 ? "Delete Draft…" : "Delete Drafts…", role: .destructive) {
