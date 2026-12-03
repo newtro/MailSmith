@@ -1,0 +1,57 @@
+name: MailSmith
+options:
+  bundleIdPrefix: ai.johnnycode
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 232A77467G
+targets:
+  MailSmith:
+    type: application
+    platform: macOS
+    sources:
+      - path: MailSmith
+    dependencies:
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.johnnycode.mailsmith
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: MailSmith
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ENABLE_HARDENED_RUNTIME: YES
+        # Not sandboxed on purpose: the AI engine runs the user's own codex CLI.
+        ENABLE_APP_SANDBOX: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  MailSmithTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: MailSmithTests
+    dependencies:
+      - target: MailSmith
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.johnnycode.mailsmith.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  MailSmith:
+    build:
+      targets:
+        MailSmith: all
+        MailSmithTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MailSmithTests
