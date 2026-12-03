@@ -309,8 +309,9 @@ final class RemailProvider: MailProvider {
             "bcc": message.bcc.map(\.email),
             "subject": message.subject,
             "text": message.text,
-            // The idempotency key. Client-generated, as the server asks.
-            "draft_id": UUID().uuidString.lowercased(),
+            // The idempotency key. Client-generated, as the server asks, and
+            // the same for every attempt at sending this message.
+            "draft_id": message.draftID,
         ]
         if let html = message.html, !html.isEmpty { body["html"] = html }
         if !message.attachments.isEmpty {
@@ -323,7 +324,10 @@ final class RemailProvider: MailProvider {
         // ignores In-Reply-To/References from a client, so none are sent.
         var mailbox: String?
         if let parent = message.inReplyTo.map({ RemailMessageID($0.id) }), case .message = parent {
-            body["reply_to_message"] = parent.serverID
+            // Only a reply threads under its parent. A forward also names the
+            // original (for its attachments) but carries no thread id, and
+            // must start a conversation of its own.
+            if message.threadID != nil { body["reply_to_message"] = parent.serverID }
             // A reply is sent from the mailbox that holds the message.
             mailbox = parent.mailbox
         }

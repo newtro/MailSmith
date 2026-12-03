@@ -264,6 +264,7 @@ final class GmailProviderTests: XCTestCase {
             .json(["id": "m1", "threadId": "t1", "labelIds": ["INBOX"], "payload": [
                 "mimeType": "multipart/mixed", "filename": "",
                 "headers": [
+                    ["name": "To", "value": "me@example.com, \"Lee, Ann\" <ann@example.com>, bob@example.com"],
                     ["name": "Cc", "value": "=?UTF-8?B?SsO8cmdlbg==?= <j@example.com>, c2@example.com"],
                     ["name": "Bcc", "value": "b@example.com"],
                     ["name": "Reply-To", "value": "Replies <r@example.com>"],
@@ -281,6 +282,8 @@ final class GmailProviderTests: XCTestCase {
         XCTAssertEqual(body.ref, MessageRef(accountID: "acct-1", id: "m1"))
         XCTAssertEqual(body.html, "<b>hi</b>")
         XCTAssertNil(body.text)
+        XCTAssertEqual(body.to, [EmailAddress(email: "me@example.com"), EmailAddress(name: "Lee, Ann", email: "ann@example.com"),
+                                 EmailAddress(email: "bob@example.com")])
         XCTAssertEqual(body.cc, [EmailAddress(name: "Jürgen", email: "j@example.com"), EmailAddress(email: "c2@example.com")])
         XCTAssertEqual(body.bcc.map(\.email), ["b@example.com"])
         XCTAssertEqual(body.replyTo, [EmailAddress(name: "Replies", email: "r@example.com")])
@@ -438,6 +441,47 @@ final class GmailProviderTests: XCTestCase {
         fresh.threadID = nil
         try await GmailFixtures.provider(server).send(fresh)
         XCTAssertNil(server.calls[1].json["threadId"])
+    }
+
+    /// `messages/send` has no idempotency key: after a 5xx the mail may
+    /// already be on its way, so the client must not send it again.
+    func testSendIsNotRetriedOnAServerError() async {
+        let server = GmailFakeServer { _, _ in .error(503, "Backend Error") }
+        let message = OutgoingMessage(accountID: "acct-1", from: EmailAddress(email: "me@example.com"),
+                                      to: [EmailAddress(email: "ann@example.com")], subject: "Hi", text: "ok")
+        let provider = GmailFixtures.provider(server)
+        await XCTAssertThrowsMailError(.http(status: 503, message: "Backend Error")) {
+            try await provider.send(message)
+        }
+        XCTAssertEqual(server.apiCalls, ["POST /messages/send"])
+    }
+
+    /// A 429 (or a rate-limit 403) is a refusal — nothing was sent — and a
+    /// 401 only means the token aged out. Both are still retried.
+    func testSendIsStillRetriedWhenTheRequestWasRefused() async throws {
+        let message = OutgoingMessage(accountID: "acct-1", from: EmailAddress(email: "me@example.com"),
+                                      to: [EmailAddress(email: "ann@example.com")], subject: "Hi", text: "ok")
+        let limited = GmailFakeServer { call, earlier in
+            if call.path == "/token" { return .json(["access_token": "access-2", "expires_in": 3600]) }
+            switch earlier {
+            case 0: return .error(429, "Too many requests")
+            case 1: return .error(403, "User-rate limit exceeded.", reason: "userRateLimitExceeded")
+            case 2: return .error(401, "Invalid Credentials")
+            default: return .json(["id": "sent1"])
+            }
+        }
+        try await GmailFixtures.provider(limited).send(message)
+        XCTAssertEqual(limited.apiCalls, Array(repeating: "POST /messages/send", count: 4))
+
+        // A refusal followed by a server error: the retry stops there.
+        let mixed = GmailFakeServer { _, earlier in
+            earlier == 0 ? .error(429, "Too many requests") : .error(500, "Internal error")
+        }
+        let provider = GmailFixtures.provider(mixed)
+        await XCTAssertThrowsMailError(.http(status: 500, message: "Internal error")) {
+            try await provider.send(message)
+        }
+        XCTAssertEqual(mixed.apiCalls.count, 2)
     }
 
     func testSendAddressesDefaultFirstAndFallbackOn403() async throws {

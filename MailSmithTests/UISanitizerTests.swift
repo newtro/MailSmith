@@ -301,3 +301,76 @@ final class UISanitizerTests: XCTestCase {
         XCTAssertLessThanOrEqual(AttachmentFiles.safeFilename(String(repeating: "a", count: 500) + ".pdf").count, 200)
     }
 }
+
+// MARK: - CSS escapes
+
+extension UISanitizerTests {
+    /// `\75rl(` is `url(` and `@\69mport` is `@import` to a browser; both
+    /// have to be to the sanitizer too.
+    func testCSSEscapesAreDecoded() {
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes(#"\75rl(x)"#), "url(x)")
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes(#"@\69mport"#), "@import")
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes(#"\000075 rl(x)"#), "url(x)")
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes(#"u\rl(x)"#), "url(x)")
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes(#"a\0 b"#), "a\u{FFFD}b")
+        XCTAssertEqual(HTMLSanitizer.decodingCSSEscapes("color:red"), "color:red")
+    }
+
+    func testEscapedURLInAnInlineStyleIsNeutralized() {
+        let outcome = HTMLSanitizer.sanitizedStyle(
+            #"color:red;background:\75rl(https://track.example/p.gif)"#, blockRemote: true)
+        XCTAssertEqual(outcome.blockedURLs, ["https://track.example/p.gif"])
+        XCTAssertFalse(outcome.css.contains("track.example"))
+        XCTAssertFalse(outcome.css.contains("\\75"))
+        XCTAssertTrue(outcome.css.contains("color:red"))
+        XCTAssertTrue(outcome.css.contains("background:none"))
+    }
+
+    func testEscapedImportAndExpressionInAnInlineStyleAreRefused() {
+        XCTAssertEqual(HTMLSanitizer.sanitizeStyle(#"@\69mport 'https://evil.example/a.css'"#, blockRemote: true), "")
+        XCTAssertEqual(HTMLSanitizer.sanitizeStyle(#"width:\65xpression(alert(1))"#, blockRemote: false), "")
+        XCTAssertEqual(HTMLSanitizer.sanitizeStyle(#"p\6fsition:fixed;top:0"#, blockRemote: false), "top:0")
+    }
+
+    func testEscapedImportAndURLInAStylesheetAreRemoved() {
+        let imported = HTMLSanitizer.sanitizeStylesheet(
+            #"@\69mport "https://evil.example/a.css"; p { color: red }"#, blockRemote: true)
+        XCTAssertFalse(imported.css.lowercased().contains("import"))
+        XCTAssertFalse(imported.css.contains("evil.example"))
+        XCTAssertTrue(imported.css.contains("p { color: red }"))
+
+        let fetched = HTMLSanitizer.sanitizeStylesheet(
+            #"div { background: \75rl(https://track.example/p.gif) } p { color: red }"#, blockRemote: true)
+        XCTAssertEqual(fetched.blockedURLs, ["https://track.example/p.gif"])
+        XCTAssertFalse(fetched.css.contains("track.example"))
+        XCTAssertTrue(fetched.css.contains("background: none"))
+
+        XCTAssertEqual(HTMLSanitizer.sanitizeStylesheet(#"a { width: \65xpression(alert(1)) }"#, blockRemote: false).css, "")
+    }
+
+    /// An escaped backslash is a literal backslash; decoding it must not hand
+    /// the browser a fresh escape that spells `url(`.
+    func testDecodingDoesNotCreateANewEscape() {
+        let outcome = HTMLSanitizer.sanitizedStyle(
+            #"background:\5c 75rl(https://a.example/x);color:\75rl(https://b.example/y)"#, blockRemote: true)
+        XCTAssertFalse(outcome.css.contains(#"\75rl("#))
+        XCTAssertFalse(outcome.css.contains("b.example"))
+        // What the browser decodes from the output names no fetching function.
+        XCTAssertFalse(HTMLSanitizer.decodingCSSEscapes(outcome.css).lowercased().contains("url(https"))
+    }
+
+    /// Escapes that hide nothing are left exactly as written.
+    func testHarmlessEscapesAreKeptAsWritten() {
+        let css = #".sm\:hidden { content: "\201C" } a { background: url(https://x.example/a.png) }"#
+        let outcome = HTMLSanitizer.sanitizeStylesheet(css, blockRemote: false)
+        XCTAssertEqual(outcome.css, css)
+        XCTAssertEqual(HTMLSanitizer.sanitizeStyle(#"content:"\201C";color:red"#, blockRemote: true), #"content:"\201C";color:red"#)
+    }
+
+    func testEscapedURLIsBlockedThroughTheWholeSanitizer() {
+        let html = #"<style>div{background:\75rl(https://track.example/a.gif)}</style><p style="background:\75rl(https://track.example/b.gif)">x</p>"#
+        let result = HTMLSanitizer.sanitize(html, blockRemoteImages: true)
+        XCTAssertFalse(result.html.contains("track.example"))
+        XCTAssertFalse(result.styles.contains("track.example"))
+    }
+}

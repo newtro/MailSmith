@@ -76,6 +76,7 @@ final class AppModel: ObservableObject {
     private var reloadTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var timer: Timer?
+    private var refreshAgain = false
     private var triage: [MessageRef: Triage] = [:]
 
     init(store: MailStore, ai: AIEngine, makeProvider: @escaping ProviderFactory = Providers.live) {
@@ -143,8 +144,12 @@ final class AppModel: ObservableObject {
     // MARK: Sync
 
     /// Syncs every account in the background. Coalesces with a sync already running.
+    /// A refresh asked for while one is running is not dropped: another pass
+    /// follows as soon as the current one ends.
     func refresh() {
-        guard syncTask == nil, !accounts.isEmpty else { return }
+        guard !accounts.isEmpty else { return }
+        guard syncTask == nil else { refreshAgain = true; return }
+        refreshAgain = false
         isSyncing = true
         syncTask = Task { [weak self] in
             guard let self else { return }
@@ -156,6 +161,7 @@ final class AppModel: ObservableObject {
             self.syncTask = nil
             self.isSyncing = false
             await self.reload()
+            if self.refreshAgain { self.refresh(); return }
             if UserDefaults.standard.bool(forKey: Settings.autoTriageKey) { self.runTriage() }
         }
     }
@@ -168,6 +174,7 @@ final class AppModel: ObservableObject {
                 let cursor = try await store.cursor(accountID: account.id)
                 do {
                     let delta = try await provider.sync(cursor: cursor)
+                    guard self.account(account.id) != nil else { return }
                     try await store.apply(delta, accountID: account.id)
                     if !delta.upserts.isEmpty || !delta.removedIDs.isEmpty { await reload() }
                     if !delta.hasMore { break }
@@ -199,6 +206,7 @@ final class AppModel: ObservableObject {
     /// Rebuilds `threads` from the local cache for the current selection.
     func reload() async {
         let query = searchText.trimmingCharacters(in: .whitespaces)
+        let selection = ListSelection(scope: scope, folder: folder, starredOnly: starredOnly)
         do {
             let messages: [MessageSummary]
             if query.isEmpty {
@@ -206,12 +214,20 @@ final class AppModel: ObservableObject {
             } else {
                 messages = try await store.searchLocal(query, accountID: scope.accountID)
             }
-            guard query == searchText.trimmingCharacters(in: .whitespaces) else { return }
+            // The selection moved on while the cache was being read: a newer reload owns the list.
+            guard query == searchText.trimmingCharacters(in: .whitespaces),
+                  selection == ListSelection(scope: scope, folder: folder, starredOnly: starredOnly) else { return }
             unreadCounts = try await store.unreadInboxCounts()
             threads = buildThreads(messages, applyCategory: query.isEmpty)
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private struct ListSelection: Equatable {
+        var scope: AccountScope
+        var folder: FolderRole
+        var starredOnly: Bool
     }
 
     private func buildThreads(_ messages: [MessageSummary], applyCategory: Bool) -> [ThreadRow] {
@@ -266,12 +282,22 @@ final class AppModel: ObservableObject {
     /// the message, not thrown.
     func loadThread(accountID: String, threadID: String) async -> [ThreadMessage] {
         let summaries = (try? await store.thread(accountID: accountID, threadID: threadID)) ?? []
+        // Newest first, a few at a time: a long thread must not fire a hundred fetches at once.
+        var pending = Array(summaries.enumerated().reversed())
         return await withTaskGroup(of: (Int, ThreadMessage).self) { group in
-            for (index, summary) in summaries.enumerated() {
-                group.addTask { (index, await self.loadMessage(summary)) }
-            }
             var out = [ThreadMessage?](repeating: nil, count: summaries.count)
-            for await (index, message) in group { out[index] = message }
+            var running = 0
+            while !pending.isEmpty || running > 0 {
+                while running < 6, let (index, summary) = pending.first {
+                    pending.removeFirst()
+                    running += 1
+                    group.addTask { (index, await self.loadMessage(summary)) }
+                }
+                if let (index, message) = await group.next() {
+                    out[index] = message
+                    running -= 1
+                }
+            }
             return out.compactMap { $0 }
         }
     }
@@ -301,28 +327,29 @@ final class AppModel: ObservableObject {
     // MARK: Actions
 
     /// Applies an action locally at once, then on the server. If the server
-    /// refuses, the account is resynced so the list shows the truth again.
+    /// refuses (or is unreachable), the local change is undone, so the list never
+    /// shows a state the server does not have.
     func perform(_ action: MessageAction, on refs: [MessageRef]) async {
         guard !refs.isEmpty else { return }
         if action == .deleteForever {
             await deleteForever(refs)
             return
         }
+        var originals: [MessageRef: MessageSummary] = [:]
         do {
             var changed: [MessageSummary] = []
-            var removed: [MessageRef] = []
             for ref in refs {
                 guard var message = try await store.message(ref) else { continue }
+                originals[ref] = message
                 switch action {
                 case .markRead(let read): message.isRead = read
                 case .star(let starred): message.isStarred = starred
                 case .move(let folder): message.folder = folder
-                case .deleteForever: removed.append(ref); continue
+                case .deleteForever: continue
                 }
                 changed.append(message)
             }
             try await store.upsert(changed)
-            try await store.remove(removed)
             await reload()
         } catch {
             errorMessage = error.localizedDescription
@@ -333,9 +360,28 @@ final class AppModel: ObservableObject {
                 try await provider.apply(action, to: group.map(\.id))
             } catch {
                 errorMessage = error.localizedDescription
+                await undo(action, on: group, originals: originals)
                 refresh()
             }
         }
+    }
+
+    /// Puts back only the field the failed action changed, on the row as it is
+    /// now, so a sync that landed in between is not overwritten.
+    private func undo(_ action: MessageAction, on refs: [MessageRef], originals: [MessageRef: MessageSummary]) async {
+        var restored: [MessageSummary] = []
+        for ref in refs {
+            guard let original = originals[ref], var current = try? await store.message(ref) else { continue }
+            switch action {
+            case .markRead: current.isRead = original.isRead
+            case .star: current.isStarred = original.isStarred
+            case .move: current.folder = original.folder
+            case .deleteForever: continue
+            }
+            restored.append(current)
+        }
+        try? await store.upsert(restored)
+        await reload()
     }
 
     /// Permanent deletion is not optimistic: not every provider can do it, and a

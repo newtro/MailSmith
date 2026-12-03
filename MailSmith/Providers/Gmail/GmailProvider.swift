@@ -154,6 +154,7 @@ struct GmailProvider: MailProvider {
         }
         return MessageBody(ref: MessageRef(accountID: account.id, id: messageID),
                            html: parsed.html, text: parsed.text,
+                           to: payload.header("To") == nil ? nil : addresses("To"),
                            cc: addresses("Cc"), bcc: addresses("Bcc"), replyTo: addresses("Reply-To"),
                            messageIDHeader: payload.header("Message-ID"),
                            references: payload.header("References"),
@@ -292,7 +293,9 @@ struct GmailProvider: MailProvider {
         let raw = GmailMIME.build(message)
         var json: [String: Any] = ["raw": GmailMIME.base64URLEncode(raw)]
         if let threadID = message.threadID, !threadID.isEmpty { json["threadId"] = threadID }
-        try await client.postIgnoringBody("messages/send", json: json)
+        // Not retried on a 5xx: Gmail has no idempotency key for a send, and
+        // a message that went out before the error would go out again.
+        try await client.postIgnoringBody("messages/send", json: json, retryServerErrors: false)
     }
 
     func sendAddresses() async throws -> [EmailAddress] {

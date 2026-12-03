@@ -86,7 +86,7 @@ struct ThreadListView: View {
                                 Label("Trash", systemImage: "trash")
                             }
                         }
-                        if row.messages.contains(where: { $0.folder != .archive && $0.folder != .trash }) {
+                        if ui.canArchive([row]) {
                             Button {
                                 ui.perform(.move(.archive), on: [row], model: model)
                             } label: {

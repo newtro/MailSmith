@@ -64,7 +64,7 @@ struct MailCommands: Commands {
 
             Button("Archive") { ui.perform(.move(.archive), on: rows, model: model) }
                 .keyboardShortcut("a", modifiers: [.command, .control])
-                .disabled(none || rows.allSatisfy { row in row.messages.allSatisfy { $0.folder == .archive } })
+                .disabled(none || !ui.canArchive(rows))
             Button("Delete") { ui.delete(rows, model: model) }
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(none || !ui.canDelete(rows, model: model))

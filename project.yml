@@ -17,6 +17,13 @@ targets:
     platform: macOS
     sources:
       - path: MailSmith
+    # Files the app writes (attachments) carry the quarantine flag, so
+    # Gatekeeper checks them on open, as it does for Apple Mail. Merged with
+    # the generated Info.plist keys below.
+    info:
+      path: MailSmith/Info.plist
+      properties:
+        LSFileQuarantineEnabled: true
     dependencies:
       - sdk: libsqlite3.tbd
     settings:

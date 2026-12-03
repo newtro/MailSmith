@@ -12,6 +12,10 @@ struct ConversationView: View {
     @State private var loadedRowID: String?
     @State private var isLoading = false
     @State private var expanded: Set<MessageRef> = []
+    @Environment(\.controlActiveState) private var controlActiveState
+    /// Unread messages that arrived while nobody was looking (the app in the
+    /// background, or another window in front). Read once the reader is back.
+    @State private var pendingRead: [MessageRef] = []
 
     /// Reloads when the conversation changes or gains/loses a message, not
     /// when a flag flips.
@@ -59,6 +63,10 @@ struct ConversationView: View {
             .task(id: loadKey) {
                 await load(force: false)
                 if let last = messages.last { proxy.scrollTo(last.id, anchor: .top) }
+            }
+            .onChange(of: controlActiveState) { markPendingRead() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                markPendingRead()
             }
         }
     }
@@ -118,6 +126,7 @@ struct ConversationView: View {
         if isNewRow {
             messages = []
             expanded = []
+            pendingRead = []
             ui.openConversation = nil
         }
         isLoading = true
@@ -141,7 +150,27 @@ struct ConversationView: View {
         // left alone, so one deliberately marked unread stays that way.
         let unread = loaded.filter { !$0.summary.isRead && !alreadyShown.contains($0.id) }.map(\.summary.ref)
         if !unread.isEmpty, !force {
-            await model.perform(.markRead(true), on: unread)
+            if isBeingRead {
+                await model.perform(.markRead(true), on: unread)
+            } else {
+                pendingRead.append(contentsOf: unread.filter { !pendingRead.contains($0) })
+            }
         }
+    }
+
+    /// Someone can be reading this: the app is frontmost and this window is key.
+    private var isBeingRead: Bool {
+        ConversationView.isBeingRead(appIsActive: NSApp.isActive, windowIsKey: controlActiveState == .key)
+    }
+
+    static func isBeingRead(appIsActive: Bool, windowIsKey: Bool) -> Bool {
+        appIsActive && windowIsKey
+    }
+
+    private func markPendingRead() {
+        guard isBeingRead, !pendingRead.isEmpty else { return }
+        let refs = pendingRead
+        pendingRead = []
+        Task { await model.perform(.markRead(true), on: refs) }
     }
 }

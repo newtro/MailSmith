@@ -19,13 +19,14 @@ final class UIComposeTests: XCTestCase {
                          replyTo: [EmailAddress] = [], subject: String = "Lunch?",
                          text: String? = "Shall we?\nThanks", html: String? = nil,
                          messageID: String? = "<m2@example.com>", references: String? = "<m1@example.com>",
-                         attachments: [AttachmentInfo] = [], withBody: Bool = true) -> ThreadMessage {
+                         attachments: [AttachmentInfo] = [], withBody: Bool = true,
+                         bodyTo: [EmailAddress]? = nil) -> ThreadMessage {
         let ref = MessageRef(accountID: "acct", id: "msg-2")
         let summary = MessageSummary(
             ref: ref, threadID: "thread-1", folder: .inbox, from: from ?? ann, to: to ?? [me, bob],
             subject: subject, snippet: "Shall we?", date: Date(timeIntervalSince1970: 1_767_603_600),
             isRead: true, isStarred: false, hasAttachments: !attachments.isEmpty)
-        let body = MessageBody(ref: ref, html: html, text: text, cc: cc, replyTo: replyTo,
+        let body = MessageBody(ref: ref, html: html, text: text, to: bodyTo, cc: cc, replyTo: replyTo,
                                messageIDHeader: messageID, references: references, attachments: attachments)
         return ThreadMessage(summary: summary, body: withBody ? body : nil)
     }
@@ -97,6 +98,53 @@ final class UIComposeTests: XCTestCase {
     func testFromPrefersTheAddressTheOriginalWasSentTo() {
         XCTAssertEqual(draft(.reply, message(to: [bob], cc: [EmailAddress(email: "Alias@example.com")])).from, alias)
         XCTAssertNil(draft(.reply, message(to: [bob])).from)
+    }
+
+    /// Remail's summary lists only the recipients on our side; the body has
+    /// the whole To header, and Reply All must not drop the others.
+    func testReplyAllUsesTheFullToHeaderFromTheBody() {
+        let d = draft(.replyAll, message(to: [me], cc: [cat], bodyTo: [me, bob, EmailAddress(name: "Dee", email: "dee@example.com")]))
+        XCTAssertEqual(d.to.map(\.email), ["ann@example.com", "bob@example.com", "dee@example.com"])
+        XCTAssertEqual(d.cc, [cat])
+
+        // Nothing in the body's list (an older server): the summary still serves.
+        XCTAssertEqual(draft(.replyAll, message(to: [me, bob], bodyTo: [])).to, [ann, bob])
+        XCTAssertEqual(draft(.replyAll, message(to: [me, bob], bodyTo: nil)).to, [ann, bob])
+    }
+
+    func testReplyAllToMyOwnMessageUsesTheFullToHeader() {
+        let sent = message(from: me, to: [ann], bodyTo: [ann, bob])
+        XCTAssertEqual(draft(.replyAll, sent).to, [ann, bob])
+        XCTAssertEqual(draft(.reply, sent).to, [ann, bob])
+    }
+
+    func testFromPrefersAnAddressNamedOnlyInTheFullToHeader() {
+        XCTAssertEqual(draft(.reply, message(to: [bob], bodyTo: [bob, EmailAddress(email: "Alias@example.com")])).from, alias)
+    }
+
+    func testForwardHeaderListsTheFullToHeader() {
+        let d = draft(.forward, message(to: [me], bodyTo: [me, bob, cat]))
+        XCTAssertTrue(d.body.contains("To: Me <me@example.com>, bob@example.com, Cat <cat@example.com>"))
+    }
+
+    // MARK: Idempotency
+
+    /// Every Send click in one compose window carries the same key, so a
+    /// retry after a lost response cannot deliver twice.
+    func testOutgoingDraftIDIsStableAcrossAttemptsOfOneWindow() {
+        let d = draft(.reply, message())
+        func attempt(_ body: String) -> OutgoingMessage {
+            d.outgoing(accountID: "acct", from: me, to: d.to, cc: [], bcc: [], subject: d.subject,
+                       body: body, attachments: [])
+        }
+        let first = attempt("one"), second = attempt("one, edited after the error")
+        XCTAssertEqual(first.draftID, second.draftID)
+        XCTAssertEqual(first.draftID, d.id.uuidString.lowercased())
+        XCTAssertNotNil(UUID(uuidString: first.draftID))
+
+        let other = draft(.reply, message())
+        XCTAssertNotEqual(other.outgoing(accountID: "acct", from: me, to: [], cc: [], bcc: [], subject: "",
+                                         body: "", attachments: []).draftID, first.draftID)
     }
 
     func testForwardHasNoRecipients() {

@@ -373,6 +373,7 @@ struct RemailWireDetail: Decodable {
             text: nonEmpty(text),
             // `addresses` is what the message's headers name; the bare lists
             // are what the row stored (older servers send only those).
+            to: addresses.map { $0.to.map(\.emailAddress) },
             cc: addresses.map { $0.cc.map(\.emailAddress) } ?? RemailAddresses.parse(cc),
             bcc: addresses.map { $0.bcc.map(\.emailAddress) } ?? RemailAddresses.parse(bcc),
             replyTo: addresses?.replyTo.map(\.emailAddress)

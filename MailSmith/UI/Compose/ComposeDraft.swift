@@ -37,6 +37,9 @@ struct ComposeDraft: Identifiable {
         // Threading only makes sense inside the account the original lives in.
         let sameAccount = inReplyTo == nil || inReplyTo?.accountID == accountID
         return OutgoingMessage(
+            // The window's own id: a second click on Send after a failure
+            // (or a lost response) repeats the key instead of minting one.
+            draftID: id.uuidString.lowercased(),
             accountID: accountID, from: from, to: to, cc: cc, bcc: bcc,
             subject: Self.singleLine(subject), text: body, html: nil,
             inReplyTo: sameAccount ? inReplyTo : nil,
@@ -114,8 +117,9 @@ enum ReplyBuilder {
                      "From: \(message.summary.from.formatted)",
                      "Date: \(RelativeDate.full(message.summary.date, calendar: calendar, locale: locale))",
                      "Subject: \(message.summary.subject)"]
-        if !message.summary.to.isEmpty {
-            lines.append("To: " + message.summary.to.map(\.formatted).joined(separator: ", "))
+        let to = originalTo(of: message)
+        if !to.isEmpty {
+            lines.append("To: " + to.map(\.formatted).joined(separator: ", "))
         }
         if let cc = message.body?.cc, !cc.isEmpty {
             lines.append("Cc: " + cc.map(\.formatted).joined(separator: ", "))
@@ -124,6 +128,13 @@ enum ReplyBuilder {
     }
 
     // MARK: Headers
+
+    /// The original's To recipients: the full header when the body carries
+    /// it, else the summary's list (which may hold only our own side).
+    static func originalTo(of message: ThreadMessage) -> [EmailAddress] {
+        if let to = message.body?.to, !to.isEmpty { return to }
+        return message.summary.to
+    }
 
     /// The References header of a reply: the original's chain plus its own id.
     static func references(for body: MessageBody?) -> String? {
@@ -150,11 +161,12 @@ enum ReplyBuilder {
         let summary = message.summary
         let own = Set(ownAddresses.map { $0.email.lowercased() })
         let originalCc = message.body?.cc ?? []
+        let originalTo = originalTo(of: message)
         var draft = ComposeDraft(mode: mode, accountID: summary.ref.accountID)
         draft.inReplyTo = summary.ref
 
         // Answer from the address the original was sent to, when it is one of ours.
-        draft.from = (summary.to + originalCc).lazy
+        draft.from = (originalTo + originalCc).lazy
             .compactMap { recipient in ownAddresses.first { $0.email.lowercased() == recipient.email.lowercased() } }
             .first
 
@@ -184,13 +196,13 @@ enum ReplyBuilder {
             // the people you sent it to, not with yourself.
             let primary: [EmailAddress]
             if !replyTo.isEmpty { primary = replyTo }
-            else if fromSelf, !summary.to.isEmpty { primary = summary.to }
+            else if fromSelf, !originalTo.isEmpty { primary = originalTo }
             else { primary = [summary.from] }
 
             if mode == .reply {
                 draft.to = Recipients.unique(primary)
             } else {
-                var to = Recipients.unique(primary + (fromSelf ? [] : summary.to), excluding: own)
+                var to = Recipients.unique(primary + (fromSelf ? [] : originalTo), excluding: own)
                 if to.isEmpty { to = Recipients.unique(primary) }
                 draft.to = to
                 draft.cc = Recipients.unique(originalCc, excluding: own.union(to.map { $0.email.lowercased() }))

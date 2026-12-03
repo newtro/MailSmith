@@ -486,6 +486,7 @@ final class RemailRequestTests: XCTestCase {
         XCTAssertEqual(body.ref, MessageRef(accountID: "acct", id: id))
         XCTAssertEqual(body.html, "<p>Hello</p>")
         XCTAssertEqual(body.text, "Hello")
+        XCTAssertEqual(body.to, [EmailAddress(name: "Scott", email: "sam@example.com")])
         XCTAssertEqual(body.cc, [EmailAddress(name: "Carol", email: "carol@x.test")])
         XCTAssertEqual(body.bcc, [])
         XCTAssertEqual(body.replyTo, [EmailAddress(email: "replies@external.test")])
@@ -628,6 +629,7 @@ final class RemailRequestTests: XCTestCase {
         let draftID = try XCTUnwrap(body.removeValue(forKey: "draft_id") as? String)
         XCTAssertNotNil(UUID(uuidString: draftID))
         XCTAssertEqual(draftID, draftID.lowercased())
+        XCTAssertEqual(draftID, message.draftID)
         let want: [String: Any] = [
             "from": "scott@newtro.test",
             "to": ["sender@external.test"],
@@ -642,6 +644,45 @@ final class RemailRequestTests: XCTestCase {
         ]
         // Threading headers are the server's to derive: none are sent.
         XCTAssertEqual(body as NSDictionary, want as NSDictionary)
+    }
+
+    /// The idempotency key belongs to the message, not to the attempt: a
+    /// retry after a failure (or a lost response) repeats it.
+    func testRetryingASendRepeatsTheDraftID() async throws {
+        let attempts = LockedCounter()
+        let server = RemailFakeServer { call in
+            guard call.path == "/api/mail/send" else { return (200, sendersJSON) }
+            return attempts.next() == 0 ? (502, #"{"error":"Bad gateway."}"#) : (200, #"{"id":"x"}"#)
+        }
+        let message = OutgoingMessage(accountID: "acct", from: EmailAddress(email: "scott@newtro.test"),
+                                      to: [EmailAddress(email: "a@b.test")], subject: "Hi", text: "Body")
+        let provider = makeProvider(server)
+        do {
+            try await provider.send(message)
+            XCTFail("expected the first attempt to fail")
+        } catch {}
+        try await provider.send(message)
+
+        let keys = server.calls("/api/mail/send").map { $0.body["draft_id"] as? String }
+        XCTAssertEqual(keys, [message.draftID, message.draftID])
+
+        let another = OutgoingMessage(accountID: "acct", from: message.from, to: message.to, subject: "Hi", text: "Body")
+        XCTAssertNotEqual(another.draftID, message.draftID)
+    }
+
+    /// A forward names the original (its attachments come from there) but
+    /// has no thread id; it must not be filed as a reply to it.
+    func testForwardIsNotThreadedAsAReply() async throws {
+        let server = RemailFakeServer { _ in (200, #"{"id":"x"}"#) }
+        let forward = OutgoingMessage(
+            accountID: "acct", from: EmailAddress(email: "scott@newtro.test"),
+            to: [EmailAddress(email: "a@b.test")], subject: "Fwd: Hi", text: "FYI",
+            inReplyTo: MessageRef(accountID: "acct", id: "\(linked):\(msgA)"), threadID: nil)
+        try await makeProvider(server).send(forward)
+        let call = try XCTUnwrap(server.calls("/api/mail/send").first)
+        XCTAssertNil(call.body["reply_to_message"])
+        // Still sent from the mailbox that holds the original.
+        XCTAssertEqual(call.body["mailbox"] as? String, linked)
     }
 
     func testNewMessageIsPinnedToTheMailboxItsFromBelongsTo() async throws {
@@ -765,5 +806,15 @@ final class RemailAuthTests: XCTestCase {
         } catch {
             guard case .decoding = error as? MailError else { return XCTFail("\(error)") }
         }
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        value += 1
+        return value - 1
     }
 }

@@ -152,8 +152,17 @@ struct ComposeView: View {
         }))
         .task { await prepare() }
         .onChange(of: controlActiveState) { ui.composeWindowIsKey = controlActiveState == .key }
-        .onAppear { ui.composeWindowIsKey = true }
-        .onDisappear { ui.composeWindowIsKey = false }
+        .onAppear {
+            ui.composeWindowIsKey = true
+            ComposeRegistry.shared.set(draft.id, hasUnsentContent: isDirty || isSending)
+        }
+        .onChange(of: isDirty || isSending) {
+            ComposeRegistry.shared.set(draft.id, hasUnsentContent: isDirty || isSending)
+        }
+        .onDisappear {
+            ui.composeWindowIsKey = false
+            ComposeRegistry.shared.set(draft.id, hasUnsentContent: false)
+        }
     }
 
     // MARK: Header

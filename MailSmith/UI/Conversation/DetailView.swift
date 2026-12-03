@@ -62,7 +62,7 @@ struct DetailView: View {
                 Label("Archive", systemImage: "archivebox")
             }
             .help("Archive (⌃⌘A)")
-            .disabled(none || rows.allSatisfy { row in row.messages.allSatisfy { $0.folder == .archive } })
+            .disabled(none || !ui.canArchive(rows))
             Button {
                 ui.delete(rows, model: model)
             } label: {

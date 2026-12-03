@@ -105,6 +105,132 @@ final class UISupportTests: XCTestCase {
         XCTAssertFalse(ui.canDelete([row("t1", folder: .trash)], model: model))
     }
 
+    // MARK: Archive
+
+    func testArchiveIsOfferedOnlyFromInboxJunkAndTrash() {
+        for folder in [FolderRole.inbox, .junk, .trash] {
+            XCTAssertTrue(UIState.canArchive([row("m", folder: folder)]), "\(folder)")
+        }
+        for folder in [FolderRole.sent, .drafts, .archive] {
+            XCTAssertFalse(UIState.canArchive([row("m", folder: folder)]), "\(folder)")
+        }
+        XCTAssertFalse(UIState.canArchive([]))
+        XCTAssertTrue(UIState.canArchive([row("s", folder: .sent), row("i")]))
+    }
+
+    /// A mixed selection (search results) archives the inbox mail and leaves
+    /// sent mail and drafts where they are.
+    func testArchiveMovesOnlyTheArchivableMessages() {
+        let mixed = ThreadRow(accountID: "remail", threadID: "t", messages: [
+            summary("in"), summary("out", folder: .sent), summary("wip", folder: .drafts),
+        ])
+        let refs = UIState.archivableRefs([mixed, row("s2", folder: .sent), row("j", folder: .junk)])
+        XCTAssertEqual(refs.map(\.id), ["in", "j"])
+    }
+
+    @MainActor
+    func testArchivingSentMailThroughAnyRouteTouchesNothing() async throws {
+        let store = try MailStore(path: nil)
+        let account = Account(id: "remail", kind: .remail, email: "r@example.com")
+        try await store.saveAccount(account)
+        let model = AppModel(store: store, ai: UITestEngine(), makeProvider: { UITestProvider(account: $0) })
+        await model.addAccount(account)
+        let ui = UIState()
+        ui.selection = ["remail|s1"]
+        // The route every Archive control and the Move menu share.
+        ui.perform(.move(.archive), on: [row("s1", folder: .sent)], model: model)
+        XCTAssertEqual(ui.selection, ["remail|s1"])
+    }
+
+    // MARK: Attachments on disk
+
+    private func quarantineAttribute(_ url: URL) -> String? {
+        let size = getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        let read = getxattr(url.path, "com.apple.quarantine", &buffer, size, 0, 0)
+        return read > 0 ? String(decoding: buffer.prefix(read), as: UTF8.self) : nil
+    }
+
+    func testFilesWrittenForPreviewAndSaveAreQuarantined() throws {
+        let url = try AttachmentFiles.writeTemporary(Data("#!/bin/sh\necho hi\n".utf8), filename: "run.command")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        XCTAssertTrue(url.path.hasPrefix(AttachmentFiles.temporaryRoot.path))
+        // The raw flag is `flags;time;agent;uuid`; Launch Services keeps the
+        // type and agent name against the uuid.
+        let flag = try XCTUnwrap(quarantineAttribute(url), "no com.apple.quarantine on the preview file")
+        XCTAssertEqual(flag.split(separator: ";", omittingEmptySubsequences: false).count, 4, flag)
+        let values = try url.resourceValues(forKeys: [.quarantinePropertiesKey])
+        XCTAssertEqual(values.quarantineProperties?[kLSQuarantineTypeKey as String] as? String,
+                       kLSQuarantineTypeEmailAttachment as String)
+
+        // Save As: onto a file that exists, and from a source that lost its flag.
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mailsmith-save-\(UUID().uuidString).command")
+        defer { try? FileManager.default.removeItem(at: destination) }
+        try Data("old".utf8).write(to: destination)
+        removexattr(url.path, "com.apple.quarantine", 0)
+        XCTAssertNil(quarantineAttribute(url))
+        try AttachmentFiles.save(url, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination), Data("#!/bin/sh\necho hi\n".utf8))
+        XCTAssertNotNil(quarantineAttribute(destination), "no com.apple.quarantine on the saved file")
+    }
+
+    func testPurgingRemovesEveryPreviewedAttachment() throws {
+        let url = try AttachmentFiles.writeTemporary(Data("x".utf8), filename: "a.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        AttachmentFiles.purgeTemporary()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: AttachmentFiles.temporaryRoot.path))
+        // And the folder comes back on the next preview.
+        let again = try AttachmentFiles.writeTemporary(Data("y".utf8), filename: "b.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: again.path))
+        AttachmentFiles.purgeTemporary()
+    }
+
+    // MARK: Quitting with a draft open
+
+    @MainActor
+    func testQuitAsksOnlyWhenAComposeWindowHoldsSomethingUnsent() {
+        let registry = ComposeRegistry.shared
+        let first = UUID(), second = UUID()
+        defer {
+            registry.set(first, hasUnsentContent: false)
+            registry.set(second, hasUnsentContent: false)
+        }
+        let delegate = MailSmithAppDelegate()
+        var asked: [Int] = []
+        var answer = false
+        delegate.confirmDiscard = { count in asked.append(count); return answer }
+
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        XCTAssertEqual(asked, [])
+
+        registry.set(first, hasUnsentContent: true)
+        registry.set(second, hasUnsentContent: true)
+        registry.set(second, hasUnsentContent: true)
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(asked, [2])
+
+        answer = true
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+
+        // Sent or discarded: nothing left to ask about.
+        registry.set(first, hasUnsentContent: false)
+        registry.set(second, hasUnsentContent: false)
+        asked = []
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        XCTAssertEqual(asked, [])
+    }
+
+    // MARK: Reading
+
+    func testArrivingMailIsReadOnlyWhileSomeoneIsLooking() {
+        XCTAssertTrue(ConversationView.isBeingRead(appIsActive: true, windowIsKey: true))
+        XCTAssertFalse(ConversationView.isBeingRead(appIsActive: false, windowIsKey: true))
+        XCTAssertFalse(ConversationView.isBeingRead(appIsActive: true, windowIsKey: false))
+        XCTAssertFalse(ConversationView.isBeingRead(appIsActive: false, windowIsKey: false))
+    }
+
     func testMoveDestinationsExcludeSentAndDrafts() {
         XCTAssertFalse(MoveMenu.destinations.contains(.sent))
         XCTAssertFalse(MoveMenu.destinations.contains(.drafts))

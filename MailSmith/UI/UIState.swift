@@ -66,6 +66,10 @@ final class UIState: ObservableObject {
     /// the selection moves to the row that follows, the way Mail does.
     func perform(_ action: MessageAction, on rows: [ThreadRow], model: AppModel) {
         guard !rows.isEmpty else { return }
+        if action == .move(.archive) {
+            archive(rows, model: model)
+            return
+        }
         var refs = rows.flatMap(\.refs)
         if case .deleteForever = action {
             refs = deletableDrafts(rows, model: model)
@@ -141,6 +145,36 @@ final class UIState: ObservableObject {
             Task { await model.perform(.move(.trash), on: refs) }
         }
         if !drafts.isEmpty { pendingDeleteDrafts = drafts }
+    }
+
+    /// Folders Archive files mail out of. Not Sent or Drafts: on Gmail that
+    /// is a server no-op that only hides the mail locally, and on Remail it
+    /// really moves sent mail.
+    nonisolated static let archivableFolders: Set<FolderRole> = [.inbox, .junk, .trash]
+
+    nonisolated static func canArchive(_ rows: [ThreadRow]) -> Bool {
+        rows.contains { row in row.messages.contains { archivableFolders.contains($0.folder) } }
+    }
+
+    /// The messages of `rows` Archive applies to; the rest stay where they are.
+    nonisolated static func archivableRefs(_ rows: [ThreadRow]) -> [MessageRef] {
+        rows.flatMap { row in row.messages.filter { archivableFolders.contains($0.folder) }.map(\.ref) }
+    }
+
+    func canArchive(_ rows: [ThreadRow]) -> Bool { Self.canArchive(rows) }
+
+    /// Archive (⌃⌘A): only the messages in an archivable folder move.
+    func archive(_ rows: [ThreadRow], model: AppModel) {
+        let refs = Self.archivableRefs(rows)
+        guard !refs.isEmpty else { return }
+        // A row leaves the list only when every message in it moves.
+        let removed = Set(rows.filter { row in
+            row.messages.allSatisfy { Self.archivableFolders.contains($0.folder) }
+        }.map(\.id))
+        if !selection.isDisjoint(with: removed) {
+            selection = nextSelection(afterRemoving: removed, in: model.threads)
+        }
+        Task { await model.perform(.move(.archive), on: refs) }
     }
 
     func canDelete(_ rows: [ThreadRow], model: AppModel) -> Bool {

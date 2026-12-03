@@ -39,15 +39,65 @@ enum AttachmentFiles {
         return "doc"
     }
 
+    /// Where previewed attachments are written: `$TMPDIR/MailSmith-Attachments`.
+    static var temporaryRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("MailSmith-Attachments", isDirectory: true)
+    }
+
+    /// Deletes every attachment written for preview. Run at launch and at
+    /// quit, so decrypted mail attachments do not pile up in the temp folder.
+    static func purgeTemporary() {
+        try? FileManager.default.removeItem(at: temporaryRoot)
+    }
+
+    /// Once per launch: clears what an earlier run (or a crash) left behind.
+    /// Touched at launch by the app delegate and before the first write, so
+    /// it happens whichever comes first.
+    static let purgeStaleOnce: Void = purgeTemporary()
+
+    /// Marks a file as having come from mail (`com.apple.quarantine`), so
+    /// Gatekeeper checks it when it is opened, as it does for Apple Mail.
+    /// Set by hand as well as through `LSFileQuarantineEnabled`: the Info.plist
+    /// key does not cover every way a file gets written.
+    static func quarantine(_ url: URL) throws {
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeEmailAttachment as String,
+            kLSQuarantineAgentNameKey as String: "MailSmith",
+        ]
+        var target = url
+        try target.setResourceValues(values)
+    }
+
     /// Writes attachment data to a private temporary folder for Quick Look.
     static func writeTemporary(_ data: Data, filename: String) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailSmith-Attachments", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = purgeStaleOnce
+        let folder = temporaryRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let url = folder.appendingPathComponent(safeFilename(filename))
-        try data.write(to: url, options: .atomic)
+        do {
+            try data.write(to: url, options: .atomic)
+            try quarantine(url)
+        } catch {
+            // Never leave an unflagged attachment behind for Quick Look to open.
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
         return url
+    }
+
+    /// Copies a previewed attachment to where the user chose, replacing what
+    /// is there, and flags the copy the same way.
+    static func save(_ source: URL, to destination: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: source, to: destination)
+        // The copy carries the source's flag where the volume keeps extended
+        // attributes; this makes sure of it. A volume that cannot store one
+        // (FAT, some network shares) still gets the file.
+        try? quarantine(destination)
     }
 }
 
@@ -138,10 +188,7 @@ struct AttachmentChips: View {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
-            try FileManager.default.copyItem(at: url, to: destination)
+            try AttachmentFiles.save(url, to: destination)
         } catch {
             self.error = "Could not save: \(error.localizedDescription)"
         }

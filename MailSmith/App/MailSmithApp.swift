@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct MailSmithApp: App {
+    @NSApplicationDelegateAdaptor(MailSmithAppDelegate.self) private var appDelegate
     @StateObject private var model: AppModel
 
     init() {

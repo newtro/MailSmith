@@ -166,6 +166,9 @@ struct MessageBody: Codable, Hashable, Sendable {
     var ref: MessageRef
     var html: String?
     var text: String?
+    /// The full To header when the provider exposes it. Prefer this over
+    /// `MessageSummary.to`, which may hold only the recipients on our side.
+    var to: [EmailAddress]?
     var cc: [EmailAddress] = []
     var bcc: [EmailAddress] = []
     var replyTo: [EmailAddress] = []
@@ -183,6 +186,9 @@ struct OutgoingAttachment: Hashable, Sendable {
 }
 
 struct OutgoingMessage: Sendable {
+    /// Stable for the life of one composed message (lowercase UUID). Providers
+    /// use it as the idempotency key, so retrying a send cannot deliver twice.
+    var draftID: String = UUID().uuidString.lowercased()
     var accountID: String
     var from: EmailAddress
     var to: [EmailAddress]

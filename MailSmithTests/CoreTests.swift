@@ -83,6 +83,19 @@ final class HTMLTextTests: XCTestCase {
         XCTAssertEqual(HTMLText.plain(from: html), "Hi there & welcome\nLine’s end\nnext")
     }
 
+    func testBareAngleBracketsStayText() {
+        XCTAssertEqual(HTMLText.plain(from: "<p>I <3 this, 1 < 2</p><P>Next</P>"), "I <3 this, 1 < 2\nNext")
+    }
+
+    func testHostileUnclosedMarkupIsLinear() {
+        let scripts = String(repeating: "<script>x", count: 100_000)
+        let comments = String(repeating: "<!-- x", count: 100_000)
+        let start = Date()
+        XCTAssertEqual(HTMLText.plain(from: "before" + scripts), "before")
+        XCTAssertEqual(HTMLText.plain(from: "before" + comments), "before")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
     func testUnknownEntityIsLeftAlone() {
         XCTAssertEqual(HTMLText.decodeEntities("AT&T &bogus; &#x41;"), "AT&T &bogus; A")
     }
@@ -233,6 +246,30 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(provider.applied[0].1, ["m1"])
         model.folder = .archive
         try await waitUntil("archive list") { model.threads.count == 1 }
+    }
+
+    func testFailedActionIsUndoneLocally() async throws {
+        let account = Account(id: "a1", kind: .gmail, email: "a@gmail.com")
+        let provider = FakeProvider(account: account, syncs: [.success(SyncDelta(upserts: [summary("m1")], nextCursor: "c"))])
+        provider.applyError = MailError.http(status: 503, message: "down")
+        let model = try await makeModel(provider)
+        await model.start()
+        try await waitUntil("sync") { model.threads.count == 1 && !model.isSyncing }
+        await model.perform(.move(.trash), on: [MessageRef(accountID: "a1", id: "m1")])
+        XCTAssertEqual(model.threads.map(\.threadID), ["m1"])
+        XCTAssertNotNil(model.errorMessage)
+        let stored = try await model.store.message(MessageRef(accountID: "a1", id: "m1"))
+        XCTAssertEqual(stored?.folder, .inbox)
+    }
+
+    func testRefreshDuringSyncRunsAgain() async throws {
+        let account = Account(id: "a1", kind: .gmail, email: "a@gmail.com")
+        let provider = FakeProvider(account: account, syncs: [.success(SyncDelta(upserts: [summary("m1")], nextCursor: "c1"))])
+        let model = try await makeModel(provider)
+        await model.start()
+        model.refresh()
+        try await waitUntil("second pass") { provider.cursors.count >= 2 && !model.isSyncing }
+        XCTAssertEqual(Array(provider.cursors.prefix(2)), [nil, "c1"])
     }
 
     func testCategoryFilterAndTriage() async throws {

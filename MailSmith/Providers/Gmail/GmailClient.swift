@@ -263,8 +263,13 @@ struct GmailClient: Sendable {
     }
 
     /// For calls whose response body is not needed.
-    func postIgnoringBody(_ path: String, json: [String: Any] = [:]) async throws {
-        _ = try await send("POST", path, json: json)
+    ///
+    /// `retryServerErrors: false` is for calls that are not idempotent
+    /// (`messages/send`): after a 5xx the server may already have done the
+    /// work, so trying again could do it twice. A 429 or rate-limit 403 is a
+    /// refusal, and is still retried.
+    func postIgnoringBody(_ path: String, json: [String: Any] = [:], retryServerErrors: Bool = true) async throws {
+        _ = try await send("POST", path, json: json, retryServerErrors: retryServerErrors)
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -275,7 +280,8 @@ struct GmailClient: Sendable {
         }
     }
 
-    func send(_ method: String, _ path: String, query: [(String, String)] = [], json: [String: Any]? = nil) async throws -> Data {
+    func send(_ method: String, _ path: String, query: [(String, String)] = [], json: [String: Any]? = nil,
+              retryServerErrors: Bool = true) async throws -> Data {
         guard var components = URLComponents(url: GmailHTTP.apiBase.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
             throw MailError.decoding("bad path \(path)")
         }
@@ -312,7 +318,8 @@ struct GmailClient: Sendable {
             if status == 401 { throw MailError.authRequired(await tokens.accountEmail) }
 
             let rateLimited = status == 429 || (status == 403 && Self.rateLimitReasons.contains(info.reason ?? ""))
-            if (rateLimited || (500..<600).contains(status)), backoffs < maxBackoffRetries {
+            let serverError = retryServerErrors && (500..<600).contains(status)
+            if (rateLimited || serverError), backoffs < maxBackoffRetries {
                 let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
                 let delay = min(retryAfter ?? (0.5 * pow(2, Double(backoffs))), 8)
                 backoffs += 1

@@ -828,11 +828,14 @@ enum HTMLSanitizer {
         // `position:/**/fixed` as the same declaration as `position:fixed`,
         // and an exact-string match saw two different strings.
         let cleaned = strippingCSSComments(value.replacingOccurrences(of: "\n", with: " "))
-        let lowered = cleaned.lowercased()
+        // Matched with escapes decoded: `\75rl(` is `url(` to a browser.
+        let lowered = decodingCSSEscapes(cleaned).lowercased()
         for poison in cssPoison + ["@import"] where lowered.contains(poison) {
             return StyleOutcome(css: "", blockedURLs: [])
         }
-        var css = cleaned
+        // An escaped spelling of a fetching function is neutralized in its
+        // decoded form; CSS that spells none that way is left as written.
+        var css = Self.spellsKeywordWithEscapes(cleaned, decodedLowercased: lowered) ? decodingCSSEscapes(cleaned, forOutput: true) : cleaned
         var blocked: [String] = []
         if blockRemote, cssFetchFunctions.contains(where: { lowered.contains($0) }) {
             // Only the fetching function goes — `background:#fff url(x)`
@@ -877,7 +880,9 @@ enum HTMLSanitizer {
         var css = strippingCSSComments(raw)
             .replacingOccurrences(of: "<!--", with: "")
             .replacingOccurrences(of: "-->", with: "")
-        let lowered = css.lowercased()
+        // Matched with escapes decoded: `@\69mport` is `@import` to a browser.
+        let lowered = decodingCSSEscapes(css).lowercased()
+        if spellsKeywordWithEscapes(css, decodedLowercased: lowered) { css = decodingCSSEscapes(css, forOutput: true) }
         if cssPoison.contains(where: { lowered.contains($0) }) {
             return StylesheetOutcome(css: "", blockedURLs: [], declaresDark: false)
         }
@@ -1030,6 +1035,80 @@ enum HTMLSanitizer {
             index += 1
         }
         return String(out)
+    }
+
+    /// CSS with its backslash escapes resolved (`\75rl(` → `url(`,
+    /// `@\69mport` → `@import`), the way a browser reads it before it decides
+    /// what a token is. Hex escapes take up to six digits and swallow one
+    /// following whitespace; any other escaped character stands for itself.
+    /// NUL, surrogates and out-of-range values become U+FFFD, as in CSS.
+    ///
+    /// `forOutput` is for text that goes back to the browser: a decoded
+    /// backslash is written as `\5c `, so it stays the literal character it
+    /// was and cannot start a new escape (`\5c 75rl(` must not become
+    /// `\75rl(`, which is `url(`).
+    static func decodingCSSEscapes(_ value: String, forOutput: Bool = false) -> String {
+        guard value.contains("\\") else { return value }
+        let chars = Array(value.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        var index = 0
+        func emit(_ scalar: Unicode.Scalar) {
+            if forOutput, scalar == "\\" {
+                out.append(contentsOf: "\\5c ".unicodeScalars)
+            } else {
+                out.append(scalar)
+            }
+        }
+        func hexValue(_ scalar: Unicode.Scalar) -> UInt32? {
+            switch scalar.value {
+            case 0x30...0x39: return scalar.value - 0x30
+            case 0x41...0x46: return scalar.value - 0x41 + 10
+            case 0x61...0x66: return scalar.value - 0x61 + 10
+            default: return nil
+            }
+        }
+        while index < chars.count {
+            guard chars[index] == "\\" else {
+                out.append(chars[index])
+                index += 1
+                continue
+            }
+            index += 1
+            guard index < chars.count else { break }
+            if hexValue(chars[index]) != nil {
+                var code: UInt32 = 0
+                var digits = 0
+                while index < chars.count, digits < 6, let digit = hexValue(chars[index]) {
+                    code = code * 16 + digit
+                    digits += 1
+                    index += 1
+                }
+                if index < chars.count, chars[index] == "\r", index + 1 < chars.count, chars[index + 1] == "\n" {
+                    index += 2
+                } else if index < chars.count, [" ", "\t", "\n", "\r", "\u{0C}"].contains(chars[index]) {
+                    index += 1
+                }
+                emit(code == 0 ? "\u{FFFD}" : (Unicode.Scalar(code) ?? "\u{FFFD}"))
+            } else if chars[index] == "\n" || chars[index] == "\r" || chars[index] == "\u{0C}" {
+                // An escaped newline is a line continuation: nothing at all.
+                index += 1
+            } else {
+                emit(chars[index])
+                index += 1
+            }
+        }
+        return String(out)
+    }
+
+    /// Whether escapes are hiding something this sanitizer matches on: the
+    /// decoded text names a keyword the text as written does not.
+    static func spellsKeywordWithEscapes(_ css: String, decodedLowercased: String) -> Bool {
+        guard css.contains("\\") else { return false }
+        let written = css.lowercased()
+        let keywords = cssFetchFunctions + cssPoison + ["@import", "@font-face", "position", "cid:", "//"]
+        return keywords.contains {
+            decodedLowercased.components(separatedBy: $0).count != written.components(separatedBy: $0).count
+        }
     }
 
     /// Whether a raw attribute value names an http(s) fetch.

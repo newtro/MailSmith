@@ -38,7 +38,7 @@ struct RowActionsMenu: View {
         }
     }
 
-    private var canArchive: Bool { rows.contains { row in row.messages.contains { $0.folder != .archive } } }
+    private var canArchive: Bool { ui.canArchive(rows) }
     private var canTrash: Bool { rows.contains { row in row.messages.contains { $0.folder != .trash } } }
 
     private func composeFor(_ mode: ComposeMode) {
@@ -66,7 +66,8 @@ struct MoveMenu: View {
                 } label: {
                     Label(folder.title, systemImage: folder.systemImage)
                 }
-                .disabled(rows.allSatisfy { row in row.messages.allSatisfy { $0.folder == folder } })
+                .disabled(rows.allSatisfy { row in row.messages.allSatisfy { $0.folder == folder } }
+                          || (folder == .archive && !ui.canArchive(rows)))
             }
         } label: {
             Label("Move to", systemImage: "folder")
