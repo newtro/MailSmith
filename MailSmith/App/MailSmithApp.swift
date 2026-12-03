@@ -23,7 +23,7 @@ struct MailSmithApp: App {
         }
         .commands { MailCommands(model: model) }
 
-        Settings {
+        SwiftUI.Settings {
             SettingsView()
                 .environmentObject(model)
         }
