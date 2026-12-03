@@ -277,7 +277,8 @@ final class AppModel: ObservableObject {
     }
 
     private func loadMessage(_ summary: MessageSummary) async -> ThreadMessage {
-        if let cached = try? await store.body(summary.ref) {
+        // Drafts change under the same id, so their bodies are never served from cache.
+        if summary.folder != .drafts, let cached = try? await store.body(summary.ref) {
             return ThreadMessage(summary: summary, body: cached)
         }
         guard let provider = provider(for: summary.ref.accountID) else {
@@ -303,6 +304,10 @@ final class AppModel: ObservableObject {
     /// refuses, the account is resynced so the list shows the truth again.
     func perform(_ action: MessageAction, on refs: [MessageRef]) async {
         guard !refs.isEmpty else { return }
+        if action == .deleteForever {
+            await deleteForever(refs)
+            return
+        }
         do {
             var changed: [MessageSummary] = []
             var removed: [MessageRef] = []
@@ -331,6 +336,21 @@ final class AppModel: ObservableObject {
                 refresh()
             }
         }
+    }
+
+    /// Permanent deletion is not optimistic: not every provider can do it, and a
+    /// row removed locally would stay hidden while the message lives on.
+    private func deleteForever(_ refs: [MessageRef]) async {
+        for (accountID, group) in Dictionary(grouping: refs, by: \.accountID) {
+            guard let provider = provider(for: accountID) else { continue }
+            do {
+                try await provider.apply(.deleteForever, to: group.map(\.id))
+                try await store.remove(group)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+        await reload()
     }
 
     func send(_ message: OutgoingMessage) async throws {
