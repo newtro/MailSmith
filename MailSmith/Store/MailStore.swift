@@ -27,7 +27,7 @@ actor MailStore {
     static func defaultPath() throws -> String {
         let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                               appropriateFor: nil, create: true)
-            .appendingPathComponent("MailSmith", isDirectory: true)
+            .appendingPathComponent(AppIdentity.dataFolderName, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("mail.sqlite").path
     }

@@ -22,6 +22,14 @@ struct MailCommands: Commands {
     }
 
     var body: some Commands {
+        #if !DEBUG
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") {
+                MailSmithAppDelegate.current?.checkForUpdates()
+            }
+        }
+        #endif
+
         CommandGroup(replacing: .newItem) {
             Button("New Message") { ui.newMessage(model: model, openWindow: openWindow) }
                 .keyboardShortcut("n", modifiers: .command)

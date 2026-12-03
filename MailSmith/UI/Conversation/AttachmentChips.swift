@@ -41,7 +41,7 @@ enum AttachmentFiles {
 
     /// Where previewed attachments are written: `$TMPDIR/MailSmith-Attachments`.
     static var temporaryRoot: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("MailSmith-Attachments", isDirectory: true)
+        FileManager.default.temporaryDirectory.appendingPathComponent(AppIdentity.isRelease ? "MailSmith-Attachments" : "MailSmith-Dev-Attachments", isDirectory: true)
     }
 
     /// Deletes every attachment written for preview. Run at launch and at

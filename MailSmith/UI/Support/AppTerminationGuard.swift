@@ -1,4 +1,5 @@
 import AppKit
+import Sparkle
 
 /// The compose windows that hold something unsent. Each window reports its
 /// own state; quitting asks before throwing any of it away.
@@ -22,7 +23,19 @@ final class MailSmithAppDelegate: NSObject, NSApplicationDelegate {
     /// Asks the question; replaced in tests. Returns true to quit.
     var confirmDiscard: @MainActor (_ count: Int) -> Bool = MailSmithAppDelegate.runDiscardAlert
 
+    /// Nil in Debug and under tests: "MailSmith Dev" never updates itself from the release feed.
+    private(set) var updater: SPUStandardUpdaterController?
+
+    /// SwiftUI wraps the adaptor's delegate, so `NSApp.delegate` is not this object.
+    private(set) static weak var current: MailSmithAppDelegate?
+
+    func checkForUpdates() { updater?.checkForUpdates(nil) }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.current = self
+        #if !DEBUG
+        updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        #endif
         // Attachments previewed in an earlier run.
         _ = AttachmentFiles.purgeStaleOnce
     }

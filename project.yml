@@ -4,11 +4,18 @@ options:
   deploymentTarget:
     macOS: "15.0"
   createIntermediateGroups: true
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.0
 settings:
   base:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     MACOSX_DEPLOYMENT_TARGET: "15.0"
+    # Tools/release.sh passes the real values when it archives a release.
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: 232A77467G
 targets:
@@ -24,21 +31,40 @@ targets:
       path: MailSmith/Info.plist
       properties:
         LSFileQuarantineEnabled: true
+        # "MailSmith" in Release, "MailSmith Dev" in Debug (MAILSMITH_DISPLAY_NAME below), so a
+        # dev build never looks like, or shares data with, the installed app.
+        CFBundleDisplayName: $(MAILSMITH_DISPLAY_NAME)
+        CFBundleName: $(MAILSMITH_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Sparkle: the feed and downloads are published by Tools/release.sh.
+        SUFeedURL: https://raw.githubusercontent.com/newtro/MailSmith/main/appcast.xml
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
+        SUPublicEDKey: Ezl8lB6Z6JnAQ08oLRWy8uOWsNpPxzlNEV4d5+xFyEU=
     dependencies:
       - sdk: libsqlite3.tbd
+      - package: Sparkle
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ai.johnnycode.mailsmith
+        PRODUCT_NAME: MailSmith
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: MailSmith
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         INFOPLIST_KEY_NSHumanReadableCopyright: ""
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
         ENABLE_HARDENED_RUNTIME: YES
         # Not sandboxed on purpose: the AI engine runs the user's own codex CLI.
         ENABLE_APP_SANDBOX: NO
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      # Debug is "MailSmith Dev": its own bundle id, so its own defaults, Keychain items and
+      # mail cache (all derived from the bundle id). Release is the installed app.
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: ai.johnnycode.mailsmith.debug
+          MAILSMITH_DISPLAY_NAME: MailSmith Dev
+          ASSETCATALOG_COMPILER_APPICON_NAME: AppIconDev
+        Release:
+          PRODUCT_BUNDLE_IDENTIFIER: ai.johnnycode.mailsmith
+          MAILSMITH_DISPLAY_NAME: MailSmith
+          ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   MailSmithTests:
     type: bundle.unit-test
     platform: macOS

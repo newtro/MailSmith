@@ -4,7 +4,8 @@ import Security
 /// Generic-password Keychain storage. Every credential the app holds lives here,
 /// keyed `"<accountID>.<name>"`.
 enum Keychain {
-    static let service = "ai.johnnycode.mailsmith"
+    /// The bundle id, so "MailSmith Dev" (Debug) never reads the installed app's credentials.
+    static let service = AppIdentity.bundleID
 
     static func set(_ value: String, for key: String) throws {
         let data = Data(value.utf8)
